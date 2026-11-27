@@ -1,0 +1,294 @@
+{
+  "uid": "shred-audit-raw",
+  "title": "shred-audit raw (ClickHouse)",
+  "schemaVersion": 39,
+  "editable": true,
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "tags": [
+    "shred-audit",
+    "clickhouse"
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "ref",
+        "label": "reference",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "shredaudit-ch"
+        },
+        "query": "SELECT DISTINCT provider FROM shred_audit.fec_sets WHERE ts > now() - INTERVAL 1 HOUR ORDER BY provider",
+        "refresh": 2,
+        "current": {
+          "text": "terra-1",
+          "value": "terra-1"
+        }
+      },
+      {
+        "name": "other",
+        "label": "compare",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "shredaudit-ch"
+        },
+        "query": "SELECT DISTINCT provider FROM shred_audit.fec_sets WHERE ts > now() - INTERVAL 1 HOUR ORDER BY provider",
+        "refresh": 2,
+        "current": {
+          "text": "terra-1b",
+          "value": "terra-1b"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "table",
+      "title": "Per-shred arrival vs ${ref} over the selected range",
+      "description": "Same shred, two providers: provider arrival minus ${ref} arrival on this box's kernel clock. Positive = ${ref} was earlier.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "shredaudit-ch"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "shredaudit-ch"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "WITH s AS (SELECT slot, fec_set_index, is_code, shred_index, provider, min(rx_ns) AS rx FROM shred_audit.shreds WHERE $__timeFilter(ts) GROUP BY slot, fec_set_index, is_code, shred_index, provider) SELECT o.provider AS provider, count() AS shreds, round(100 * countIf(o.rx > r.rx) / count(), 2) AS ref_first_pct, round(quantile(0.1)(o.rx - r.rx) / 1000, 1) AS p10_us, round(quantile(0.5)(o.rx - r.rx) / 1000, 1) AS p50_us, round(quantile(0.9)(o.rx - r.rx) / 1000, 1) AS p90_us, round(quantile(0.99)(o.rx - r.rx) / 1000, 1) AS p99_us, round(avg(o.rx - r.rx) / 1000, 1) AS mean_us FROM s AS r INNER JOIN s AS o USING (slot, fec_set_index, is_code, shred_index) WHERE r.provider = '${ref}' AND o.provider != '${ref}' GROUP BY provider ORDER BY p50_us"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Median lead of ${ref} per minute (other \u2212 ${ref})",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "shredaudit-ch"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "\u00b5s",
+          "custom": {
+            "lineWidth": 1,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "min",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "shredaudit-ch"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "WITH s AS (SELECT slot, fec_set_index, is_code, shred_index, provider, min(rx_ns) AS rx FROM shred_audit.shreds WHERE $__timeFilter(ts) GROUP BY slot, fec_set_index, is_code, shred_index, provider) SELECT toStartOfMinute(fromUnixTimestamp64Nano(r.rx)) AS time, o.provider AS provider, quantile(0.5)(o.rx - r.rx) / 1000 AS p50_us FROM s AS r INNER JOIN s AS o USING (slot, fec_set_index, is_code, shred_index) WHERE r.provider = '${ref}' AND o.provider != '${ref}' GROUP BY time, provider ORDER BY time"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "${other} \u2212 ${ref}: p10 / p50 / p90 / p99 per minute",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "shredaudit-ch"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "\u00b5s",
+          "custom": {
+            "lineWidth": 1,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "min",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "shredaudit-ch"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "WITH s AS (SELECT slot, fec_set_index, is_code, shred_index, provider, min(rx_ns) AS rx FROM shred_audit.shreds WHERE $__timeFilter(ts) GROUP BY slot, fec_set_index, is_code, shred_index, provider) SELECT toStartOfMinute(fromUnixTimestamp64Nano(r.rx)) AS time, quantile(0.1)(o.rx - r.rx) / 1000 AS p10, quantile(0.5)(o.rx - r.rx) / 1000 AS p50, quantile(0.9)(o.rx - r.rx) / 1000 AS p90, quantile(0.99)(o.rx - r.rx) / 1000 AS p99 FROM s AS r INNER JOIN s AS o USING (slot, fec_set_index, is_code, shred_index) WHERE r.provider = '${ref}' AND o.provider = '${other}' GROUP BY time ORDER BY time"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "FEC sets decoded first, share per minute",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "shredaudit-ch"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 17,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "custom": {
+            "lineWidth": 1,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "min",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "shredaudit-ch"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT time, provider, 100 * wins / sum(wins) OVER (PARTITION BY time) AS share FROM (SELECT toStartOfMinute(fromUnixTimestamp64Nano(min_decode)) AS time, argMin(provider, decode_ns) AS provider, count() AS wins FROM (SELECT slot, fec_set_index, provider, assumeNotNull(decode_ns) AS decode_ns, min(assumeNotNull(decode_ns)) OVER (PARTITION BY slot, fec_set_index) AS min_decode FROM shred_audit.fec_sets WHERE $__timeFilter(ts) AND decode_ns IS NOT NULL) WHERE decode_ns = min_decode GROUP BY time, slot, fec_set_index) GROUP BY time, provider, wins ORDER BY time"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Missed / invalid / duplicated shreds per minute",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "shredaudit-ch"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 17,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "min",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "shredaudit-ch"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT toStartOfMinute(ts) AS time, provider, sum(missed) + sum(invalid) + sum(duplicated) AS bad FROM shred_audit.fec_sets WHERE $__timeFilter(ts) GROUP BY time, provider ORDER BY time"
+        }
+      ]
+    }
+  ]
+}

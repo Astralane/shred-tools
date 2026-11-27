@@ -80,6 +80,46 @@ pub struct ExportCfg {
     pub mode: ExportMode,
     #[serde(default)]
     pub postgres: PostgresCfg,
+    #[serde(default)]
+    pub clickhouse: ClickhouseCfg,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ClickhouseCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_ch_url")]
+    pub url: String,
+    #[serde(default = "default_ch_database")]
+    pub database: String,
+    #[serde(default = "default_ch_user")]
+    pub user: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default = "default_ch_flush_secs")]
+    pub flush_secs: u64,
+    #[serde(default = "default_true")]
+    pub shreds: bool,
+    #[serde(default = "default_retention_days")]
+    pub sets_retention_days: u64,
+    #[serde(default = "default_ch_shreds_retention_days")]
+    pub shreds_retention_days: u64,
+}
+
+impl Default for ClickhouseCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: default_ch_url(),
+            database: default_ch_database(),
+            user: default_ch_user(),
+            password: String::new(),
+            flush_secs: default_ch_flush_secs(),
+            shreds: true,
+            sets_retention_days: default_retention_days(),
+            shreds_retention_days: default_ch_shreds_retention_days(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -227,6 +267,21 @@ fn default_flush_secs() -> u64 {
 }
 fn default_retention_days() -> u64 {
     30
+}
+fn default_ch_url() -> String {
+    "http://127.0.0.1:28123".into()
+}
+fn default_ch_database() -> String {
+    "shred_audit".into()
+}
+fn default_ch_user() -> String {
+    "default".into()
+}
+fn default_ch_flush_secs() -> u64 {
+    5
+}
+fn default_ch_shreds_retention_days() -> u64 {
+    3
 }
 fn default_rotation_min_secs() -> u64 {
     30

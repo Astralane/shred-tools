@@ -165,6 +165,11 @@ fn main() -> Result<()> {
     let dump_txns = args.dump_txns && txn_compare.is_some();
 
     let mut sink = Sink::open(&cfg, export_mode, &registry, args.dump_shreds, dump_txns)?;
+    let mut ch = if cfg.export.clickhouse.enabled {
+        Some(out::ChSink::open(&cfg.export.clickhouse, &registry)?)
+    } else {
+        None
+    };
     let rotate_every = sink.rotate_interval();
     let flush_every = sink.flush_interval();
     let mut window_start = out::now_unix_ns();
@@ -241,6 +246,9 @@ fn main() -> Result<()> {
                 if args.dump_shreds {
                     stats.rows_shreds += sink.write_shreds(&registry, &verified)?;
                 }
+                if let Some(c) = ch.as_mut() {
+                    c.write_shreds(&verified);
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -256,6 +264,12 @@ fn main() -> Result<()> {
             }
             stats.observe_sets(&rows);
             stats.rows_sets += sink.write_sets(&registry, &rows)?;
+            if let Some(c) = ch.as_mut() {
+                c.write_sets(&rows);
+            }
+        }
+        if let Some(c) = ch.as_mut() {
+            c.tick();
         }
 
         let needs_sched =
@@ -328,6 +342,9 @@ fn main() -> Result<()> {
             }
             stats.observe_sets(&rows);
             stats.rows_sets += sink.write_sets(&registry, &rows)?;
+            if let Some(c) = ch.as_mut() {
+                c.write_sets(&rows);
+            }
             if let Some(tc) = &txn_compare {
                 write_txns(tc, &mut sink, &mut stats)?;
             }
@@ -366,10 +383,17 @@ fn main() -> Result<()> {
         if args.dump_shreds {
             stats.rows_shreds += sink.write_shreds(&registry, &verified)?;
         }
+        if let Some(c) = ch.as_mut() {
+            c.write_shreds(&verified);
+        }
     }
     let rows = aggregator.harvest(true);
     stats.observe_sets(&rows);
     stats.rows_sets += sink.write_sets(&registry, &rows)?;
+    if let Some(mut c) = ch.take() {
+        c.write_sets(&rows);
+        c.close();
+    }
     if let Some(tc) = txn_compare.as_mut() {
         tc.shutdown();
         txn_snap = Some(tc.final_snapshot());

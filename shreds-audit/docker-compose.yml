@@ -16,15 +16,42 @@ services:
       timeout: 3s
       retries: 10
 
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.4
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: shred_audit
+      CLICKHOUSE_USER: audit
+      CLICKHOUSE_PASSWORD: audit
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:28123:8123"
+    cpus: 4.0
+    mem_limit: 8g
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    volumes:
+      - chdata:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
   grafana:
     image: grafana/grafana:11.6.0
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
+      clickhouse:
+        condition: service_healthy
     ports:
       - "127.0.0.1:3000:3000"
     environment:
+      GF_INSTALL_PLUGINS: grafana-clickhouse-datasource 4.24.0
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
       GF_USERS_DEFAULT_THEME: dark
@@ -46,12 +73,17 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      clickhouse:
+        condition: service_healthy
     network_mode: host
     environment:
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/shred_audit
+      CLICKHOUSE_URL: http://127.0.0.1:28123
+      CLICKHOUSE_PASSWORD: audit
     volumes:
       - ./config.yaml:/etc/shred-audit/config.yaml:ro
 
 volumes:
   pgdata:
+  chdata:
   grafana:

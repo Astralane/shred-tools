@@ -1,4 +1,5 @@
 mod archive;
+mod ch;
 mod manifest;
 mod pg;
 
@@ -15,6 +16,7 @@ use crate::{
 };
 
 pub use archive::ZipSink;
+pub use ch::ChSink;
 pub use manifest::{
     build_manifest, Counters, Manifest, ProviderPing, TxnCompareSummary, TxnSource, VERSION,
 };

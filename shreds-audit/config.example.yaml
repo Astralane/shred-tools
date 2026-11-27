@@ -22,6 +22,16 @@ export:
     url: "postgres://postgres:postgres@127.0.0.1:5432/shred_audit"
     flush_secs: 15
     retention_days: 30
+  clickhouse:
+    enabled: false
+    url: "http://127.0.0.1:28123"
+    database: shred_audit
+    user: audit
+    password: audit
+    flush_secs: 5
+    shreds: true
+    sets_retention_days: 30
+    shreds_retention_days: 3
 
 verify_threads: 0
 fec_max_wait_slots: 10

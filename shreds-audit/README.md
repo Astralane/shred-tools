@@ -394,6 +394,36 @@ getBlock health, latency per window and bundle). The alert rules are in
 | Vote flag / tagging protocol | warn | server `is_vote` or `filters` lists disagree |
 | Slower than shreds | warn | p50 vs fastest shred provider > 50 ms (placeholder) |
 
+#### Raw per-shred data: ClickHouse
+
+The stack also runs ClickHouse (`127.0.0.1:28123`, user `audit`, password `audit`,
+database `shred_audit`). With `export.clickhouse.enabled: true` the collector writes,
+next to the Postgres aggregates:
+
+| table | one row per | default retention |
+|---|---|---|
+| `fec_sets` | provider × FEC set, with leader, `first_ns`, `decode_ns`, `last_ns`, counts | `sets_retention_days: 30` |
+| `shreds` | provider × received shred, with the kernel `rx_ns` | `shreds_retention_days: 3` |
+
+Retention is a ClickHouse TTL, re-applied from the config on every start (`0` keeps
+everything). Measured on four providers: about 9 bytes per shred row and 25 bytes per
+set row on disk, i.e. roughly 12 GB/day of shreds and 0.5 GB/day of sets, so the
+defaults settle near 50 GB. Set `shreds: false` to keep only the sets.
+
+`shred_pairs(minutes=N)` is a parameterized view with the arrival difference of the
+same shred between every two providers over the last N minutes:
+
+```sql
+SELECT a, b, count(), quantile(0.5)(b_minus_a_ns) / 1000 AS p50_us
+FROM shred_audit.shred_pairs(minutes = 10)
+WHERE a = 'terra-1'
+GROUP BY a, b;
+```
+
+Grafana has a second dashboard, `shred-audit raw (ClickHouse)`, built on these tables.
+The container is limited to 4 CPUs and 8 GB so heavy ad-hoc queries cannot starve the
+collector's verify threads on the same host.
+
 No contact point is provisioned — add yours in Grafana (Alerting → Contact
 points). The tables are documented in `src/filters/schema.sql`; all rows are
 per-window or per-slot deltas, so `SUM` them over a range.
