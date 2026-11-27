@@ -25,6 +25,17 @@ use super::{
 };
 
 const QUEUE_DEPTH: usize = 64;
+const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+const RETENTION_TABLES: &[(&str, &str)] = &[
+    ("provider_stats", "ts"),
+    ("txn_source_stats", "ts"),
+    ("audit_counters", "ts"),
+    ("provider_pings", "ts"),
+    ("filter_windows", "ended_at"),
+    ("filter_slot_checks", "ts"),
+    ("filter_violations", "ts"),
+    ("rpc_block_fetches", "ts"),
+];
 
 pub struct PgSink {
     names: Vec<String>,
@@ -68,11 +79,12 @@ impl PgSink {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let (tx, rx) = crossbeam_channel::bounded(QUEUE_DEPTH);
+        let retention_days = pg.retention_days;
         let writer = std::thread::Builder::new()
             .name("pg-writer".into())
             .spawn({
                 let shutdown = shutdown.clone();
-                move || writer_loop(url, host, run, rx, shutdown)
+                move || writer_loop(url, host, run, rx, shutdown, retention_days)
             })
             .context("spawning the postgres writer thread")?;
 
@@ -324,9 +336,11 @@ fn writer_loop(
     run: RunInfo,
     rx: Receiver<Batch>,
     shutdown: Arc<AtomicBool>,
+    retention_days: u64,
 ) {
     let mut client: Option<Client> = None;
     let mut degraded = false;
+    let mut last_prune: Option<Instant> = None;
 
     for batch in rx {
         if client.is_none() {
@@ -364,8 +378,39 @@ fn writer_loop(
                 degraded = true;
             }
             client = None;
+            continue;
+        }
+        if retention_days > 0 && last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
+            last_prune = Some(Instant::now());
+            match prune(c, retention_days) {
+                Ok(0) => {}
+                Ok(n) => eprintln!(
+                    "postgres export: pruned {n} row(s) older than {retention_days} day(s)"
+                ),
+                Err(e) => eprintln!("postgres export: retention prune failed ({e:#})"),
+            }
         }
     }
+}
+
+fn prune(client: &mut Client, retention_days: u64) -> Result<u64> {
+    let days = i32::try_from(retention_days).unwrap_or(i32::MAX);
+    let mut deleted = 0;
+    for (table, column) in RETENTION_TABLES {
+        let exists: bool = client
+            .query_one("SELECT to_regclass($1) IS NOT NULL", &[table])?
+            .get(0);
+        if !exists {
+            continue;
+        }
+        deleted += client
+            .execute(
+                &format!("DELETE FROM {table} WHERE {column} < now() - make_interval(days => $1)"),
+                &[&days],
+            )
+            .with_context(|| format!("pruning {table}"))?;
+    }
+    Ok(deleted)
 }
 
 fn connect(url: &str) -> Result<Client> {
@@ -657,6 +702,7 @@ mod tests {
         let cfg = PostgresCfg {
             url: "postgres://u:p@db.example.com:5432/audit?sslmode=require".into(),
             flush_secs: 15,
+            retention_days: 30,
         };
         let err = connection_url(&cfg).unwrap_err().to_string();
         assert!(err.contains("without TLS"), "{err}");

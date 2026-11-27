@@ -371,6 +371,11 @@ The stack's Postgres listens on `127.0.0.1:5432` (user `postgres`, password
 writes wherever the config points, and in the `audit` container compose sets
 `DATABASE_URL` to the stack's own Postgres.
 
+Rows older than `export.postgres.retention_days` (default 30) are deleted once an
+hour by the writer; set it to `0` to keep everything. Each day of nonstop capture
+with four providers is roughly 65 MB, so the default caps the database at about
+2 GB (about twice that with `grpc_sources` filter audits).
+
 Grafana (http://127.0.0.1:3000) is provisioned with one dashboard, `shred-audit`,
 in the `shred-audit` folder: providers and the race on top, and three collapsed
 **Filter audit** rows at the bottom (correctness per filter, violations, windows,

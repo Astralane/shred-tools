@@ -21,6 +21,7 @@ export:
   postgres:
     url: "postgres://postgres:postgres@127.0.0.1:5432/shred_audit"
     flush_secs: 15
+    retention_days: 30
 
 verify_threads: 0
 fec_max_wait_slots: 10

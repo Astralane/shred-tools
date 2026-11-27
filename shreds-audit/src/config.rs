@@ -89,6 +89,9 @@ pub struct PostgresCfg {
 
     #[serde(default = "default_flush_secs")]
     pub flush_secs: u64,
+
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u64,
 }
 
 impl Default for PostgresCfg {
@@ -96,6 +99,7 @@ impl Default for PostgresCfg {
         Self {
             url: String::new(),
             flush_secs: default_flush_secs(),
+            retention_days: default_retention_days(),
         }
     }
 }
@@ -220,6 +224,9 @@ fn default_onchain_lag_slots() -> u64 {
 }
 fn default_flush_secs() -> u64 {
     15
+}
+fn default_retention_days() -> u64 {
+    30
 }
 fn default_rotation_min_secs() -> u64 {
     30
