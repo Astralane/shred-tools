@@ -10,6 +10,7 @@ use crate::{
     registry::Registry,
     rx::RxStats,
     sigreg::{SourceKind, TxVersionCounts},
+    telemetry::{ClockRow, Telemetry},
     verify::{ProviderVerifyStats, VerifyStats},
 };
 
@@ -17,7 +18,7 @@ use super::{hostname, now_unix_ns, WindowStats};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GIT_COMMIT: &str = env!("GIT_COMMIT");
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 5;
 
 #[derive(Serialize, Clone)]
 pub struct Manifest {
@@ -26,6 +27,11 @@ pub struct Manifest {
     pub git_commit: &'static str,
     pub schema_version: u32,
     pub hostname: String,
+    /// The operator's id for whoever ran this capture (`client_id` in the config).
+    pub client_id: Option<String>,
+    /// Latest kernel clock-discipline sample. Matching these timestamps against another
+    /// host's is only as good as both clocks.
+    pub clock: Option<ClockRow>,
     pub started_at_unix_ns: i64,
     pub ended_at_unix_ns: i64,
     pub clock_source: &'static str,
@@ -41,6 +47,9 @@ pub struct Manifest {
     pub counters: Counters,
     pub provider_shreds: Vec<ProviderShreds>,
     pub provider_pings: Vec<ProviderPing>,
+    /// Since start: the `(sender ip, local port)` pairs sending the most datagrams that matched
+    /// no provider. A sender here is usually a provider IP missing from that provider's `ips`.
+    pub unmatched_senders: Vec<crate::rx::UnmatchedSender>,
     pub leader_names: std::collections::HashMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub txn_compare: Option<TxnCompareSummary>,
@@ -96,6 +105,15 @@ pub struct ProviderShreds {
     pub invalid_sig: u64,
     pub invalid_data: u64,
     pub invalid_unknown: u64,
+    /// FEC sets this provider sent at least one shred of in the window.
+    pub fec_sets: u64,
+    /// Of those, sets that reached `num_data` distinct valid shreds.
+    pub fec_sets_decodable: u64,
+    pub shreds_missed: u64,
+    pub shreds_duplicated: u64,
+    /// Missed shreds as a share of every shred owed in those sets. Includes this host's own
+    /// drops (`udp_channel_full`, `udp_kernel_dropped`): read it together with them.
+    pub missed_pct: Option<f64>,
     /// Absent when no reconstruction ran (no `grpc_sources`).
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub deshred: Option<ProviderDeshredStats>,
@@ -107,7 +125,14 @@ pub struct ProviderPing {
     pub ip: String,
     pub kind: SourceKind,
     pub source: &'static str,
+    /// How the latest round measured this IP: `echo` (UDP echo, RTT and clock offset),
+    /// `icmp` (echo unanswered, ping only: RTT, no offset) or `none` (neither answered).
+    /// `null` before the first round.
+    pub method: Option<&'static str>,
+    pub echo_target: Option<String>,
     pub rtt_ms: Option<f64>,
+    /// Remote clock minus this host's, from the lowest-RTT echo probe of the round.
+    pub offset_ns: Option<i64>,
     pub checked_at_unix_ns: Option<i64>,
 }
 
@@ -132,6 +157,7 @@ pub struct Counters {
     pub invalid_data: u64,
     pub invalid_unknown: u64,
     pub ed25519_verifies: u64,
+    pub sig_cache_hits: u64,
     pub batch_fallbacks: u64,
     pub shreds_after_window: u64,
     pub txs_vote: u64,
@@ -144,6 +170,9 @@ pub struct Counters {
     pub deshred_recovery_errors: u64,
     pub deshred_decode_errors: u64,
     pub deshred_data_sets: u64,
+    pub ch_batches_dropped: u64,
+    pub ch_batches_failed: u64,
+    pub ch_rows_lost: u64,
 }
 
 impl Counters {
@@ -176,6 +205,7 @@ impl Counters {
             invalid_data: stats.invalid_data,
             invalid_unknown: stats.invalid_unknown,
             ed25519_verifies: v.ed25519_verifies,
+            sig_cache_hits: v.sig_cache_hits,
             batch_fallbacks: v.batch_fallbacks,
             shreds_after_window,
             txs_vote: versions.vote,
@@ -188,6 +218,9 @@ impl Counters {
             deshred_recovery_errors: deshred.deshred_recovery_errors,
             deshred_decode_errors: deshred.deshred_decode_errors,
             deshred_data_sets: deshred.deshred_data_sets,
+            ch_batches_dropped: super::ch::BATCHES_DROPPED.load(Ordering::Relaxed),
+            ch_batches_failed: super::ch::BATCHES_FAILED.load(Ordering::Relaxed),
+            ch_rows_lost: super::ch::ROWS_LOST.load(Ordering::Relaxed),
         }
     }
 }
@@ -205,6 +238,35 @@ fn deshred_total(txn: Option<&TxnCompareSummary>) -> ProviderDeshredStats {
     total
 }
 
+/// Shred-provider IPs whose latest round had no echo reply, so no clock offset for them.
+fn latency_notes(pings: &[ProviderPing]) -> Vec<String> {
+    let mut icmp = Vec::new();
+    let mut none = Vec::new();
+    for p in pings.iter().filter(|p| p.kind == SourceKind::Shred) {
+        let who = format!("{} ({})", p.provider, p.ip);
+        match p.method {
+            Some("icmp") => icmp.push(who),
+            Some("none") => none.push(who),
+            _ => {}
+        }
+    }
+    let mut notes = Vec::new();
+    if !icmp.is_empty() {
+        notes.push(format!(
+            "no UDP echo reply from {}; their latency is ICMP ping RTT only, with no clock offset, \
+             so their timestamps cannot be lined up against the provider's own records",
+            icmp.join(", ")
+        ));
+    }
+    if !none.is_empty() {
+        notes.push(format!(
+            "neither UDP echo nor ICMP ping answered from {}; no latency or clock offset for them",
+            none.join(", ")
+        ));
+    }
+    notes
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_manifest(
     stats: &WindowStats,
@@ -217,6 +279,7 @@ pub fn build_manifest(
     txn: Option<&TxnCompareSummary>,
     shreds_after_window: u64,
     started_at: i64,
+    telemetry: &Telemetry,
 ) -> Manifest {
     let counters = Counters::snapshot(rx_stats, vstats, stats, shreds_after_window, txn);
     let mut notes = Vec::new();
@@ -230,7 +293,7 @@ pub fn build_manifest(
     let full = counters.udp_channel_full;
     if full > 0 {
         notes.push(format!(
-            "{full} receive batches were dropped because the verify queue was full; \
+            "{full} packets were dropped because the verify queue was full; \
              this machine could not keep up and coverage is incomplete"
         ));
     }
@@ -264,7 +327,15 @@ pub fn build_manifest(
     let unmatched = counters.udp_unmatched;
     if unmatched > 0 {
         notes.push(format!(
-            "{unmatched} datagrams matched no provider rule and were ignored"
+            "{unmatched} datagrams matched no provider rule and were ignored. Top senders since \
+             start (sender -> local port: packets): {}. Add a sender to the matching provider's \
+             `ips` if it is theirs; full list in `unmatched_senders`",
+            rx_stats
+                .top_unmatched(5)
+                .iter()
+                .map(|u| format!("{} -> {}: {}", u.src_ip, u.dst_port, u.packets))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     notes.extend(netmon.mixed_senders(cfg, registry));
@@ -313,6 +384,31 @@ pub fn build_manifest(
         notes.extend(deshred_notes(registry, t));
         notes.extend(onchain_notes(cfg, t));
     }
+    notes.extend(latency_notes(&netmon.provider_pings(cfg, registry)));
+    let ch_lost = counters.ch_rows_lost;
+    if ch_lost > 0 {
+        notes.push(format!(
+            "{ch_lost} rows never reached ClickHouse ({} insert batches dropped because the writer \
+             fell behind, {} failed after retries). Those holes are in the ClickHouse tables only \
+             — the shreds did arrive; the `counters` table says when",
+            counters.ch_batches_dropped, counters.ch_batches_failed
+        ));
+    }
+    let clock = telemetry.latest_clock();
+    match clock {
+        Some(c) if !c.synced => notes.push(
+            "the kernel reports this host's clock as NOT synchronized (STA_UNSYNC). Differences \
+             between providers on this host are still exact, but these timestamps cannot be \
+             compared with any other machine's. Run chrony (or ptp4l + phc2sys) and re-capture"
+                .to_string(),
+        ),
+        Some(c) if c.esterror_us > 1_000 => notes.push(format!(
+            "the kernel estimates this host's clock error at {} µs; comparisons with another \
+             machine's timestamps are no better than that",
+            c.esterror_us
+        )),
+        _ => {}
+    }
     if stats.rows_txns > 0 {
         notes.push(
             "transactions.parquet carries `server_created_at_ns`, the only timestamp in this \
@@ -331,6 +427,8 @@ pub fn build_manifest(
         git_commit: GIT_COMMIT,
         schema_version: SCHEMA_VERSION,
         hostname: hostname(),
+        client_id: cfg.client_id.clone(),
+        clock,
         started_at_unix_ns: started_at,
         ended_at_unix_ns: now_unix_ns(),
         clock_source: "SO_TIMESTAMPNS (kernel, CLOCK_REALTIME, stamped at driver handoff)",
@@ -346,6 +444,7 @@ pub fn build_manifest(
         rows_txns: stats.rows_txns,
         provider_shreds: provider_shreds(registry, vstats, stats, txn),
         provider_pings: netmon.provider_pings(cfg, registry),
+        unmatched_senders: rx_stats.top_unmatched(20),
         leader_names: schedule.leader_names(),
         txn_compare: txn.cloned(),
         counters,
@@ -371,6 +470,11 @@ fn provider_shreds(
                 invalid_sig: invalid.invalid_sig,
                 invalid_data: invalid.invalid_data,
                 invalid_unknown: invalid.invalid_unknown,
+                fec_sets: invalid.sets,
+                fec_sets_decodable: invalid.decodable,
+                shreds_missed: invalid.missed,
+                shreds_duplicated: invalid.duplicated,
+                missed_pct: invalid.missed_pct(),
                 deshred: txn.map(|t| t.deshred.get(id).copied().unwrap_or_default()),
             }
         })
@@ -506,4 +610,38 @@ fn onchain_notes(cfg: &Config, txn: &TxnCompareSummary) -> Vec<String> {
         ));
     }
     notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ping(provider: &str, kind: SourceKind, method: Option<&'static str>) -> ProviderPing {
+        ProviderPing {
+            provider: provider.into(),
+            ip: "10.0.0.1".into(),
+            kind,
+            source: "configured",
+            method,
+            echo_target: None,
+            rtt_ms: None,
+            offset_ns: None,
+            checked_at_unix_ns: None,
+        }
+    }
+
+    #[test]
+    fn shred_providers_without_echo_are_called_out() {
+        let notes = latency_notes(&[
+            ping("hub", SourceKind::Shred, Some("echo")),
+            ping("other", SourceKind::Shred, Some("icmp")),
+            ping("dark", SourceKind::Shred, Some("none")),
+            ping("feed", SourceKind::Grpc, Some("icmp")),
+            ping("new", SourceKind::Shred, None),
+        ]);
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("other (10.0.0.1)") && notes[0].contains("ICMP"), "{}", notes[0]);
+        assert!(!notes[0].contains("feed") && !notes[0].contains("hub"));
+        assert!(notes[1].contains("dark (10.0.0.1)"), "{}", notes[1]);
+    }
 }

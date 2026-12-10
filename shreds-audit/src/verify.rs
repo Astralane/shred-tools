@@ -2,6 +2,8 @@
 //! recomputed from its own proof; the ed25519 check runs once per distinct
 //! `(sig, root)` in a chunk, since every shred of a FEC set shares both.
 
+use std::net::SocketAddrV4;
+
 use ahash::AHashMap;
 use ed25519_dalek::{Signature as DalekSig, VerifyingKey};
 use rayon::prelude::*;
@@ -28,10 +30,49 @@ const DATA_COMPLETE_FLAG: u8 = 0b0100_0000;
 
 type Triple = ([u8; 64], [u8; 32], Pubkey);
 
+/// Signature verdicts kept across chunks. Every shred of a FEC set carries the same signature
+/// over the same merkle root, and every provider resends it, so one verdict serves the whole set
+/// on every feed. Keyed by slot too, since the slot picks the leader the signature is checked
+/// against.
+#[derive(Default)]
+pub struct SigCache {
+    verdicts: AHashMap<(u64, [u8; 64], [u8; 32]), bool>,
+    max_slot: u64,
+}
+
+impl SigCache {
+    /// Past this many entries, verdicts for slots this far behind the newest are dropped.
+    const PRUNE_AT: usize = 200_000;
+    const KEEP_SLOTS: u64 = 512;
+
+    fn get(&self, slot: u64, sig: &[u8; 64], root: &[u8; 32]) -> Option<bool> {
+        self.verdicts.get(&(slot, *sig, *root)).copied()
+    }
+
+    fn insert(&mut self, slot: u64, sig: [u8; 64], root: [u8; 32], ok: bool) {
+        self.max_slot = self.max_slot.max(slot);
+        self.verdicts.insert((slot, sig, root), ok);
+        if self.verdicts.len() > Self::PRUNE_AT {
+            let floor = self.max_slot.saturating_sub(Self::KEEP_SLOTS);
+            self.verdicts.retain(|(slot, _, _), _| *slot >= floor);
+        }
+    }
+}
+
+/// A shred's signature verdict: already known from the cache, or pending at an index into
+/// this chunk's triples.
+#[derive(Clone, Copy)]
+enum Verdict {
+    Known(bool),
+    Pending(usize),
+}
+
 pub struct VerifiedShred {
     pub packet_index: usize,
     pub provider: ProviderId,
     pub rx_unix_ns: i64,
+    pub src: SocketAddrV4,
+    pub dst: SocketAddrV4,
     pub slot: u64,
     pub fec_set_index: u32,
     pub shred_index: u32,
@@ -86,6 +127,8 @@ pub struct VerifyStats {
     pub sig_bad: u64,
     pub proof_stripped: u64,
     pub ed25519_verifies: u64,
+    /// Shreds whose signature verdict came from the cache instead of a fresh check.
+    pub sig_cache_hits: u64,
     pub batch_fallbacks: u64,
     pub providers: Vec<ProviderVerifyStats>,
 }
@@ -104,10 +147,12 @@ pub fn verify_chunk(
     packets: &[Packet],
     schedule: &LeaderSchedule,
     shred_version: Option<u16>,
+    cache: &mut SigCache,
     stats: &mut VerifyStats,
 ) -> Vec<VerifiedShred> {
-    // Each shred with the index of its (sig, root) triple, if a verdict is possible.
-    let mut pending: Vec<(VerifiedShred, Option<usize>)> = Vec::with_capacity(packets.len());
+    // Each shred with its signature verdict, if a verdict is possible.
+    let mut pending: Vec<(VerifiedShred, Option<Verdict>)> = Vec::with_capacity(packets.len());
+    let mut triple_slots: Vec<u64> = Vec::new();
     let mut dedup: AHashMap<([u8; 64], [u8; 32]), usize> = AHashMap::new();
     let mut triples: Vec<Triple> = Vec::new();
 
@@ -183,10 +228,15 @@ pub fn verify_chunk(
         let sig: [u8; 64] = s[..64].try_into().unwrap();
         let key = root.zip(leader).map(|(root, leader)| {
             let root = root.to_bytes();
-            *dedup.entry((sig, root)).or_insert_with(|| {
+            if let Some(ok) = cache.get(slot, &sig, &root) {
+                stats.sig_cache_hits += 1;
+                return Verdict::Known(ok);
+            }
+            Verdict::Pending(*dedup.entry((sig, root)).or_insert_with(|| {
                 triples.push((sig, root, leader));
+                triple_slots.push(slot);
                 triples.len() - 1
-            })
+            }))
         });
 
         pending.push((
@@ -194,6 +244,8 @@ pub fn verify_chunk(
                 packet_index,
                 provider: p.provider,
                 rx_unix_ns: p.rx_unix_ns,
+                src: p.src,
+                dst: p.dst,
                 slot,
                 fec_set_index,
                 shred_index,
@@ -215,11 +267,17 @@ pub fn verify_chunk(
     }
 
     let verdicts = verify_triples(&triples, stats);
+    for ((sig, root, _), (slot, ok)) in triples.iter().zip(triple_slots.iter().zip(&verdicts)) {
+        cache.insert(*slot, *sig, *root, *ok);
+    }
 
     pending
         .into_iter()
         .map(|(mut shred, key)| {
-            shred.sig_ok = key.map(|i| verdicts[i]);
+            shred.sig_ok = key.map(|v| match v {
+                Verdict::Known(ok) => ok,
+                Verdict::Pending(i) => verdicts[i],
+            });
             if shred.sig_ok == Some(false) {
                 if shred.proof_stripped {
                     stats.proof_stripped += 1;

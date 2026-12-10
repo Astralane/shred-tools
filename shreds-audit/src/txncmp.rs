@@ -18,6 +18,7 @@ use crate::filters::{
 use crate::grpc::{run_source, Subscription};
 use crate::out::{TxnCompareSummary, TxnSource};
 use crate::sigreg::{SigRegistry, SourceKind, TxnRow};
+use crate::telemetry::Telemetry;
 use crate::verification::onchain_signatures::{OnchainAudit, OnchainVerifier};
 
 pub struct TxnCompare {
@@ -33,13 +34,14 @@ pub struct TxnCompare {
 }
 
 impl TxnCompare {
-    /// Returns `None` when no gRPC sources are configured.
+    /// Returns `None` when no gRPC sources are configured and `local_deshred` is off.
     pub fn start(
         cfg: &Config,
-        dump_txns: bool,
+        txn_rows: bool,
         filter_db: Option<String>,
+        telemetry: Arc<Telemetry>,
     ) -> anyhow::Result<Option<Self>> {
-        if cfg.grpc_sources.is_empty() {
+        if cfg.grpc_sources.is_empty() && !cfg.local_deshred {
             return Ok(None);
         }
 
@@ -58,7 +60,7 @@ impl TxnCompare {
         let n_sources = labels.len();
         let (names, kinds) = labels.iter().cloned().unzip();
         let mut reg = SigRegistry::new(names, kinds);
-        if dump_txns {
+        if txn_rows {
             reg.enable_txn_rows();
         }
         for (i, g) in cfg.grpc_sources.iter().enumerate() {
@@ -86,7 +88,7 @@ impl TxnCompare {
         // Bounded: a stalled deshredder drops feed instead of growing a backlog.
         let (feed, feed_rx) = crossbeam_channel::bounded::<ShredInput>(131_072);
         let deshred_metrics = Arc::new(DeshredMetrics::new(n_providers));
-        let deshredder = Deshredder::new(reg.clone(), deshred_metrics.clone());
+        let deshredder = Deshredder::new(reg.clone(), deshred_metrics.clone(), Some(telemetry));
         let deshred_handle = std::thread::Builder::new()
             .name("deshred".into())
             .spawn(move || deshredder.run(feed_rx))

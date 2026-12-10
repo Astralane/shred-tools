@@ -4,16 +4,17 @@
 
 use std::{
     io, mem,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddrV4},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::Sender;
 
@@ -23,7 +24,7 @@ use crate::registry::{ProviderId, Registry};
 const BATCH: usize = 64;
 /// Solana shreds are 1203/1228 bytes.
 const MAX_SHRED: usize = 1500;
-const CTRL_LEN: usize = 64;
+const CTRL_LEN: usize = 128;
 
 // Not exposed by `libc` on every target; identical on every Linux ABI.
 const SO_TIMESTAMPNS: libc::c_int = 35;
@@ -34,6 +35,9 @@ pub struct Packet {
     pub provider: ProviderId,
     /// Kernel CLOCK_REALTIME stamp, ns since the unix epoch.
     pub rx_unix_ns: i64,
+    pub src: SocketAddrV4,
+    /// Local address the datagram was sent to (`IP_PKTINFO`); unspecified if the kernel gave none.
+    pub dst: SocketAddrV4,
     pub data: Vec<u8>,
 }
 
@@ -42,12 +46,52 @@ pub struct RxStats {
     pub received: AtomicU64,
     pub unmatched: AtomicU64,
     pub no_timestamp: AtomicU64,
+    /// Packets (not batches) dropped because the verify queue was full.
     pub channel_full: AtomicU64,
     /// Kernel drops from a full socket queue (`SO_RXQ_OVFL`): our loss, not the provider's.
     pub kernel_dropped: AtomicU64,
     /// Oversized datagrams cut by the kernel; never parsed, or they'd look like provider defects.
     pub truncated: AtomicU64,
+    /// Unmatched datagrams by `(sender ip, local port)` since start, merged from the rx threads
+    /// about once a second.
+    pub unmatched_by: Mutex<AHashMap<(Ipv4Addr, u16), u64>>,
 }
+
+/// One `(sender, port)` pair whose traffic matched no provider.
+#[derive(Clone, serde::Serialize)]
+pub struct UnmatchedSender {
+    pub src_ip: Ipv4Addr,
+    pub dst_port: u16,
+    pub packets: u64,
+}
+
+impl RxStats {
+    /// The `n` pairs with the most unmatched datagrams, largest first.
+    pub fn top_unmatched(&self, n: usize) -> Vec<UnmatchedSender> {
+        let mut v: Vec<UnmatchedSender> = self
+            .unmatched_by
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&(src_ip, dst_port), &packets)| UnmatchedSender { src_ip, dst_port, packets })
+            .collect();
+        v.sort_by(|a, b| b.packets.cmp(&a.packets).then(a.src_ip.cmp(&b.src_ip)));
+        v.truncate(n);
+        v
+    }
+
+    fn merge_unmatched(&self, local: &mut AHashMap<Ipv4Addr, u64>, port: u16) {
+        if local.is_empty() {
+            return;
+        }
+        let mut all = self.unmatched_by.lock().unwrap();
+        for (ip, n) in local.drain() {
+            *all.entry((ip, port)).or_default() += n;
+        }
+    }
+}
+
+const UNMATCHED_MERGE_EVERY: Duration = Duration::from_secs(1);
 
 pub fn spawn_receivers(
     bind_ip: Ipv4Addr,
@@ -101,6 +145,40 @@ fn bind_socket(ip: Ipv4Addr, port: u16) -> Result<OwnedFd> {
 
     set_opt(fd, SO_TIMESTAMPNS, 1)
         .map_err(|e| anyhow!("setsockopt(SO_TIMESTAMPNS) failed: {e}"))?;
+
+    // recvmmsg checks its own timeout only after a datagram arrives, so a port with no traffic
+    // would block forever and never see `exit`. SO_RCVTIMEO bounds the wait itself.
+    let tv = libc::timeval { tv_sec: 0, tv_usec: 100_000 };
+    let r = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &tv as *const _ as *const libc::c_void,
+            mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if r < 0 {
+        return Err(anyhow!("setsockopt(SO_RCVTIMEO) failed: {}", io::Error::last_os_error()));
+    }
+
+    let one: libc::c_int = 1;
+    let r = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_PKTINFO,
+            &one as *const _ as *const libc::c_void,
+            mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if r < 0 {
+        eprintln!(
+            "warning: setsockopt(IP_PKTINFO) failed on port {port}: {} — the local address \
+             shreds arrive on will not be recorded",
+            io::Error::last_os_error()
+        );
+    }
 
     if let Err(e) = set_opt(fd, SO_RXQ_OVFL, 1) {
         eprintln!(
@@ -219,11 +297,19 @@ fn rx_loop(
     // Keeps the NetMon lock cold: only the first sighting of each source is reported.
     let mut reported_ips: AHashSet<(ProviderId, Ipv4Addr)> = AHashSet::new();
     let mut last_ovfl: u32 = 0;
+    // Unmatched senders on this port, merged into `stats` periodically to keep its lock cold.
+    let mut unmatched: AHashMap<Ipv4Addr, u64> = AHashMap::new();
+    let mut last_merge = Instant::now();
 
     while !exit.load(Ordering::Relaxed) {
+        if last_merge.elapsed() >= UNMATCHED_MERGE_EVERY {
+            stats.merge_unmatched(&mut unmatched, port);
+            last_merge = Instant::now();
+        }
         arena.reset();
-        // 100 ms so a quiet socket still notices `exit`; recreated since the kernel may
-        // decrement it. MSG_WAITFORONE returns without waiting for a full batch.
+        // Bounds a batch once the first datagram is in; SO_RCVTIMEO bounds the wait for it.
+        // Recreated since the kernel may decrement it. MSG_WAITFORONE returns without waiting
+        // for a full batch.
         let mut timeout = libc::timespec {
             tv_sec: 0,
             tv_nsec: 100_000_000,
@@ -249,7 +335,7 @@ fn rx_loop(
         for i in 0..n as usize {
             let msg = &arena.msgs[i];
             let len = msg.msg_len as usize;
-            let (ts_ns, rxq_ovfl) = parse_cmsgs(&msg.msg_hdr);
+            let (ts_ns, rxq_ovfl, dst_ip) = parse_cmsgs(&msg.msg_hdr);
 
             // Cumulative per-socket counter; account the delta.
             if let Some(ovfl) = rxq_ovfl {
@@ -275,8 +361,10 @@ fn rx_loop(
 
             stats.received.fetch_add(1, Ordering::Relaxed);
             let src_ip = Ipv4Addr::from(u32::from_be(arena.addrs[i].sin_addr.s_addr));
+            let src_port = u16::from_be(arena.addrs[i].sin_port);
             let Some(provider) = registry.resolve(src_ip, port) else {
                 stats.unmatched.fetch_add(1, Ordering::Relaxed);
+                *unmatched.entry(src_ip).or_default() += 1;
                 continue;
             };
             if reported_ips.insert((provider, src_ip)) {
@@ -286,19 +374,26 @@ fn rx_loop(
             batch.push(Packet {
                 provider,
                 rx_unix_ns,
+                src: SocketAddrV4::new(src_ip, src_port),
+                dst: SocketAddrV4::new(dst_ip.unwrap_or(Ipv4Addr::UNSPECIFIED), port),
                 data: arena.bufs[i][..len].to_vec(),
             });
         }
 
-        if !batch.is_empty() && tx.try_send(batch).is_err() {
-            stats.channel_full.fetch_add(1, Ordering::Relaxed);
+        if !batch.is_empty() {
+            if let Err(e) = tx.try_send(batch) {
+                stats
+                    .channel_full
+                    .fetch_add(e.into_inner().len() as u64, Ordering::Relaxed);
+            }
         }
     }
+    stats.merge_unmatched(&mut unmatched, port);
 }
 
-/// Returns `(SCM_TIMESTAMPNS in ns, SO_RXQ_OVFL drop count)`.
-fn parse_cmsgs(hdr: &libc::msghdr) -> (Option<i64>, Option<u32>) {
-    let (mut ts_ns, mut rxq_ovfl) = (None, None);
+/// Returns `(SCM_TIMESTAMPNS in ns, SO_RXQ_OVFL drop count, IP_PKTINFO local address)`.
+fn parse_cmsgs(hdr: &libc::msghdr) -> (Option<i64>, Option<u32>, Option<Ipv4Addr>) {
+    let (mut ts_ns, mut rxq_ovfl, mut dst) = (None, None, None);
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
         while !cmsg.is_null() {
@@ -316,11 +411,15 @@ fn parse_cmsgs(hdr: &libc::msghdr) -> (Option<i64>, Option<u32>) {
                     }
                     _ => {}
                 }
+            } else if (*cmsg).cmsg_level == libc::IPPROTO_IP && (*cmsg).cmsg_type == libc::IP_PKTINFO {
+                if let Some(info) = cmsg_value::<libc::in_pktinfo>(cmsg) {
+                    dst = Some(Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)));
+                }
             }
             cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
         }
     }
-    (ts_ns, rxq_ovfl)
+    (ts_ns, rxq_ovfl, dst)
 }
 
 /// Reads the payload only if the kernel delivered at least `size_of::<T>()` bytes.
@@ -330,3 +429,27 @@ unsafe fn cmsg_value<T>(cmsg: *const libc::cmsghdr) -> Option<T> {
     }
     Some(ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const T))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmatched_senders_merge_per_port_and_rank_by_volume() {
+        let stats = RxStats::default();
+        let a: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let b: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let mut local = AHashMap::from([(a, 3u64), (b, 10)]);
+        stats.merge_unmatched(&mut local, 20011);
+        assert!(local.is_empty());
+        let mut local = AHashMap::from([(a, 4u64)]);
+        stats.merge_unmatched(&mut local, 20011);
+        let mut local = AHashMap::from([(a, 1u64)]);
+        stats.merge_unmatched(&mut local, 20012);
+
+        let top = stats.top_unmatched(2);
+        let got: Vec<_> = top.iter().map(|u| (u.src_ip, u.dst_port, u.packets)).collect();
+        assert_eq!(got, [(b, 20011, 10), (a, 20011, 7)]);
+    }
+}
+

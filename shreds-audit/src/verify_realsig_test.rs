@@ -9,7 +9,7 @@ use solana_sdk::{hash::Hash, signature::Keypair, signer::Signer};
 use crate::{
     leader::LeaderSchedule,
     rx::Packet,
-    verify::{verify_chunk, VerifyStats},
+    verify::{verify_chunk, SigCache, VerifyStats},
 };
 
 fn make_real_shreds(slot: u64, leader: &Keypair) -> Vec<Vec<u8>> {
@@ -35,6 +35,8 @@ fn make_real_shreds(slot: u64, leader: &Keypair) -> Vec<Vec<u8>> {
         .collect()
 }
 
+const ANY: std::net::SocketAddrV4 = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0);
+
 fn packets(shreds: &[Vec<u8>]) -> Vec<Packet> {
     shreds
         .iter()
@@ -42,6 +44,8 @@ fn packets(shreds: &[Vec<u8>]) -> Vec<Packet> {
         .map(|(i, s)| Packet {
             provider: 0,
             rx_unix_ns: 1_000_000_000 + i as i64,
+            src: ANY,
+            dst: ANY,
             data: s.clone(),
         })
         .collect()
@@ -56,13 +60,13 @@ fn counts_rejects_per_provider_and_marks_forgeries_not_authentic() {
     let mut forged = shreds[0].clone();
     forged[100] ^= 0xff;
     let input = vec![
-        Packet { provider: 0, rx_unix_ns: 1, data: shreds[0].clone() },
-        Packet { provider: 1, rx_unix_ns: 2, data: forged },
-        Packet { provider: 1, rx_unix_ns: 3, data: vec![0; 10] },
+        Packet { provider: 0, rx_unix_ns: 1, src: ANY, dst: ANY, data: shreds[0].clone() },
+        Packet { provider: 1, rx_unix_ns: 2, src: ANY, dst: ANY, data: forged },
+        Packet { provider: 1, rx_unix_ns: 3, src: ANY, dst: ANY, data: vec![0; 10] },
     ];
 
     let mut stats = VerifyStats::default();
-    let out = verify_chunk(&input, &sched, None, &mut stats);
+    let out = verify_chunk(&input, &sched, None, &mut SigCache::default(), &mut stats);
 
     let authentic: Vec<_> = out.iter().map(|s| (s.packet_index, s.is_authentic())).collect();
     assert_eq!(authentic, [(0, true), (1, false)]);
@@ -84,7 +88,7 @@ fn a_zeroed_merkle_proof_is_proof_stripped_not_a_bad_signature() {
     forged[100] ^= 0xff;
 
     let mut stats = VerifyStats::default();
-    let out = verify_chunk(&packets(&[stripped, forged]), &sched, None, &mut stats);
+    let out = verify_chunk(&packets(&[stripped, forged]), &sched, None, &mut SigCache::default(), &mut stats);
 
     assert!(out.iter().all(|s| s.sig_ok == Some(false)));
     assert_eq!((stats.proof_stripped, stats.sig_bad), (1, 1));
@@ -112,7 +116,7 @@ fn ping_is_not_a_shred_and_not_a_defect() {
 
     let sched = LeaderSchedule::for_test(1000, vec![Some(Keypair::new().pubkey())]);
     let mut stats = VerifyStats::default();
-    let out = verify_chunk(&packets(&pings), &sched, None, &mut stats);
+    let out = verify_chunk(&packets(&pings), &sched, None, &mut SigCache::default(), &mut stats);
 
     assert!(out.is_empty(), "a ping must never reach the aggregator as a shred");
     assert_eq!(stats.non_shred_ping, 2, "both pings should be recognised");
@@ -135,7 +139,7 @@ fn data_hash_covers_block_content_and_only_block_content() {
 
     // No `shred_version` filter: flipped version bytes would just be dropped.
     let mut stats = VerifyStats::default();
-    let base = verify_chunk(&packets(&shreds), &sched, None, &mut stats);
+    let base = verify_chunk(&packets(&shreds), &sched, None, &mut SigCache::default(), &mut stats);
     assert!(base.iter().all(|s| s.sig_ok == Some(true)));
 
     let i = base.iter().position(|s| !s.is_code).expect("a data shred");
@@ -147,7 +151,7 @@ fn data_hash_covers_block_content_and_only_block_content() {
         let mut p = payload.clone();
         p[off] ^= 0xff;
         let mut st = VerifyStats::default();
-        let out = verify_chunk(&packets(&[p]), &sched, None, &mut st);
+        let out = verify_chunk(&packets(&[p]), &sched, None, &mut SigCache::default(), &mut st);
 
         // A dropped shred (e.g. corrupted slot) counts as both moved and rejected.
         let (hash, verified) = match out.first() {
@@ -215,7 +219,7 @@ fn ping_with_a_bad_signature_is_not_excused_as_a_ping() {
 
     let sched = LeaderSchedule::for_test(1000, vec![Some(Keypair::new().pubkey())]);
     let mut stats = VerifyStats::default();
-    verify_chunk(&packets(&[ping]), &sched, None, &mut stats);
+    verify_chunk(&packets(&[ping]), &sched, None, &mut SigCache::default(), &mut stats);
 
     assert_eq!(stats.non_shred_ping, 0, "only a verified ping may be called a ping");
     assert_eq!(stats.malformed, 1, "anything else stays malformed");
@@ -230,7 +234,7 @@ fn real_leader_signed_shreds_verify_ok() {
 
     let sched = LeaderSchedule::for_test(slot, vec![Some(leader.pubkey())]);
     let mut stats = VerifyStats::default();
-    let out = verify_chunk(&packets(&shreds), &sched, Some(42), &mut stats);
+    let out = verify_chunk(&packets(&shreds), &sched, Some(42), &mut SigCache::default(), &mut stats);
 
     assert_eq!(out.len(), shreds.len(), "all shreds should parse");
     assert!(out.iter().all(|s| s.merkle_ok), "every shred's merkle root should reconstruct");
@@ -256,7 +260,7 @@ fn flipped_signature_is_rejected() {
     }
     let sched = LeaderSchedule::for_test(slot, vec![Some(leader.pubkey())]);
     let mut stats = VerifyStats::default();
-    let out = verify_chunk(&packets(&shreds), &sched, Some(42), &mut stats);
+    let out = verify_chunk(&packets(&shreds), &sched, Some(42), &mut SigCache::default(), &mut stats);
 
     assert!(
         out.iter().all(|s| s.sig_ok == Some(false)),
@@ -274,7 +278,7 @@ fn wrong_leader_is_rejected() {
 
     let sched = LeaderSchedule::for_test(slot, vec![Some(impostor.pubkey())]);
     let mut stats = VerifyStats::default();
-    let out = verify_chunk(&packets(&shreds), &sched, Some(42), &mut stats);
+    let out = verify_chunk(&packets(&shreds), &sched, Some(42), &mut SigCache::default(), &mut stats);
 
     assert!(
         out.iter().all(|s| s.sig_ok == Some(false)),
@@ -290,7 +294,7 @@ fn unknown_leader_is_unverifiable_not_bad() {
 
     let sched = LeaderSchedule::for_test(slot + 10_000, vec![Some(leader.pubkey())]);
     let mut stats = VerifyStats::default();
-    let out = verify_chunk(&packets(&shreds), &sched, Some(42), &mut stats);
+    let out = verify_chunk(&packets(&shreds), &sched, Some(42), &mut SigCache::default(), &mut stats);
 
     assert!(out.iter().all(|s| s.sig_ok.is_none()), "no leader -> no verdict");
     assert!(
@@ -314,7 +318,7 @@ fn an_unparseable_variant_is_counted_not_condemned() {
         s[64] = variant;
 
         let mut stats = VerifyStats::default();
-        let out = verify_chunk(&packets(&[s]), &sched, None, &mut stats);
+        let out = verify_chunk(&packets(&[s]), &sched, None, &mut SigCache::default(), &mut stats);
 
         assert!(out.is_empty(), "variant {variant:#04x} must not reach the aggregator");
         assert_eq!(stats.unsupported_variant, 1, "variant {variant:#04x} must be counted");
@@ -325,4 +329,35 @@ fn an_unparseable_variant_is_counted_not_condemned() {
         assert_eq!(stats.no_merkle_root, 0, "we never even attempted the merkle check");
         assert_eq!(stats.parsed, 0);
     }
+}
+
+/// A FEC set's signature is checked once: later copies of its shreds, in later chunks and from
+/// other providers, take the cached verdict, while a forged copy still fails.
+#[test]
+fn a_verdict_is_reused_across_chunks_and_providers() {
+    let leader = Keypair::new();
+    let slot = 1000;
+    let shreds = make_real_shreds(slot, &leader);
+    let sched = LeaderSchedule::for_test(slot, vec![Some(leader.pubkey())]);
+    let mut cache = SigCache::default();
+    let mut stats = VerifyStats::default();
+
+    let first = verify_chunk(&packets(&shreds), &sched, None, &mut cache, &mut stats);
+    assert!(first.iter().all(|s| s.sig_ok == Some(true)));
+    let checked = stats.ed25519_verifies;
+    assert!(checked >= 1 && checked < shreds.len() as u64);
+
+    let mut again = packets(&shreds);
+    for p in &mut again {
+        p.provider = 1;
+    }
+    let mut forged = shreds[0].clone();
+    forged[100] ^= 0xff;
+    again.push(Packet { provider: 1, rx_unix_ns: 2, src: ANY, dst: ANY, data: forged });
+
+    let second = verify_chunk(&again, &sched, None, &mut cache, &mut stats);
+    assert!(second[..shreds.len()].iter().all(|s| s.sig_ok == Some(true)));
+    assert_eq!(second.last().unwrap().sig_ok, Some(false));
+    assert_eq!(stats.sig_cache_hits, shreds.len() as u64);
+    assert_eq!(stats.ed25519_verifies, checked + 1);
 }

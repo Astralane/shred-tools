@@ -83,6 +83,8 @@ pub struct TxnMeta {
     pub is_vote: Option<bool>,
     pub message_size: Option<u32>,
     pub connection_id: Option<u32>,
+    /// First shred index of the data set the transaction was decoded from.
+    pub data_set_start: Option<u32>,
 }
 
 pub struct TxnRow {
@@ -549,6 +551,7 @@ mod tests {
             is_vote: Some(true),
             message_size: Some(215),
             connection_id: Some(3),
+            data_set_start: None,
         };
         r.record_first(1, sig(1), 1_000, 42, meta);
         r.record_first(1, sig(1), 9_000, 42, TxnMeta::default());

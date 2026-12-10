@@ -11,6 +11,7 @@ use crossbeam_channel::Receiver;
 use serde::Serialize;
 
 use crate::sigreg::{is_simple_vote, SigRegistry, TxVersion, TxnMeta};
+use crate::telemetry::{DataSetRow, Telemetry};
 
 pub struct ShredInput {
     pub rx_unix_ns: i64,
@@ -101,14 +102,20 @@ impl DeshredMetrics {
 pub struct Deshredder {
     reg: Arc<Mutex<SigRegistry>>,
     metrics: Arc<DeshredMetrics>,
+    telemetry: Option<Arc<Telemetry>>,
     streams: HashMap<u16, ::deshred::Deshredder>,
 }
 
 impl Deshredder {
-    pub fn new(reg: Arc<Mutex<SigRegistry>>, metrics: Arc<DeshredMetrics>) -> Self {
+    pub fn new(
+        reg: Arc<Mutex<SigRegistry>>,
+        metrics: Arc<DeshredMetrics>,
+        telemetry: Option<Arc<Telemetry>>,
+    ) -> Self {
         Self {
             reg,
             metrics,
+            telemetry,
             streams: HashMap::new(),
         }
     }
@@ -125,6 +132,8 @@ impl Deshredder {
         };
         counters.fed.fetch_add(1, Ordering::Relaxed);
         let stream = self.streams.entry(input.provider).or_default();
+        let recoveries_before = stream.stats().recoveries;
+        let started = std::time::Instant::now();
         let completed = match stream.insert_bytes(input.data) {
             Ok(completed) => completed,
             Err(_) => {
@@ -139,7 +148,29 @@ impl Deshredder {
         if completed.is_empty() {
             return;
         }
+        let decode_cpu_ns = started.elapsed().as_nanos() as i64;
+        let decoded_ns = crate::out::now_unix_ns();
+        let recovered = stats.recoveries > recoveries_before;
         counters.data_sets.fetch_add(completed.len() as u64, Ordering::Relaxed);
+        if let Some(t) = &self.telemetry {
+            t.push_data_sets(completed.iter().map(|set| {
+                let (n_txs, n_votes) = set
+                    .transactions()
+                    .fold((0u32, 0u32), |(n, v), tx| (n + 1, v + is_vote(tx) as u32));
+                DataSetRow {
+                    provider: input.provider,
+                    slot: set.slot,
+                    start_index: set.start_shred_index,
+                    end_index: set.end_shred_index,
+                    n_txs,
+                    n_votes,
+                    complete_rx_ns: input.rx_unix_ns,
+                    decoded_ns,
+                    decode_cpu_ns,
+                    recovered,
+                }
+            }));
+        }
         let mut reg = self.reg.lock().unwrap();
         for set in &completed {
             for tx in set.transactions() {
@@ -150,6 +181,7 @@ impl Deshredder {
                 let meta = TxnMeta {
                     is_vote: Some(is_vote),
                     version: Some(version(tx, is_vote)),
+                    data_set_start: Some(set.start_shred_index),
                     ..TxnMeta::default()
                 };
                 reg.record_first(input.provider as usize, sig, input.rx_unix_ns, set.slot, meta);
@@ -186,7 +218,7 @@ mod tests {
         let names = (0..providers).map(|i| format!("p{i}")).collect();
         let reg = SigRegistry::new(names, vec![SourceKind::Shred; providers]);
         let metrics = Arc::new(DeshredMetrics::new(providers));
-        (Deshredder::new(Arc::new(Mutex::new(reg)), metrics.clone()), metrics)
+        (Deshredder::new(Arc::new(Mutex::new(reg)), metrics.clone(), None), metrics)
     }
 
     #[test]

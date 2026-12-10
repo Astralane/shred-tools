@@ -276,7 +276,7 @@ impl IntervalFold {
     }
 }
 
-fn counter_deltas(now: &Counters, prev: &Counters) -> Vec<(String, i64)> {
+pub(crate) fn counter_deltas(now: &Counters, prev: &Counters) -> Vec<(String, i64)> {
     let now = serde_json::to_value(now).expect("Counters is a flat struct of integers");
     let prev = serde_json::to_value(prev).expect("Counters is a flat struct of integers");
     now.as_object()
@@ -585,6 +585,9 @@ mod tests {
             leader: None,
             first_ns: 0,
             decode_ns,
+            data_complete_ns: None,
+            num_data: None,
+            num_coding: None,
             last_ns: 0,
             n_data: 30,
             n_code: 2,
@@ -677,7 +680,7 @@ mod tests {
         assert_eq!(deltas["shreds_parsed"], 40);
         assert_eq!(
             deltas.len(),
-            31,
+            35,
             "every field of Counters must reach the database; add one and this moves"
         );
     }

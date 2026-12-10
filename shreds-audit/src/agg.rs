@@ -17,7 +17,11 @@ pub struct SetRow {
     pub first_ns: i64,
     /// Arrival of the k-th distinct shred (k = num_data): when the set became decodable.
     pub decode_ns: Option<i64>,
+    /// When every data shred of the set had arrived: usable with no Reed-Solomon recovery.
+    pub data_complete_ns: Option<i64>,
     pub last_ns: i64,
+    pub num_data: Option<u16>,
+    pub num_coding: Option<u16>,
     pub n_data: u32,
     pub n_code: u32,
     pub expected_total: Option<u32>,
@@ -50,6 +54,8 @@ struct SetState {
     last_ns: Option<i64>,
     /// One per new position; `num_data` may be learned late, so the k-th is picked at finalize.
     arrivals: Vec<i64>,
+    /// `(position, rx)` of the first copy of each data position.
+    data_arrivals: Vec<(u32, i64)>,
     /// `(is_code, shred_index, data_hash)`; classified at finalize since the
     /// leader-signed copy may arrive later from another provider.
     invalid_shreds: Vec<(bool, u32, Option<[u8; 32]>)>,
@@ -71,6 +77,7 @@ impl SetState {
             first_ns: None,
             last_ns: None,
             arrivals: Vec::new(),
+            data_arrivals: Vec::new(),
             invalid_shreds: Vec::new(),
             duplicated: 0,
             unverifiable: 0,
@@ -179,6 +186,9 @@ impl Aggregator {
         };
         if is_new_position {
             st.arrivals.push(s.rx_unix_ns);
+            if !s.is_code {
+                st.data_arrivals.push((s.position, s.rx_unix_ns));
+            }
         }
 
         st.first_ns = Some(st.first_ns.map_or(s.rx_unix_ns, |f| f.min(s.rx_unix_ns)));
@@ -257,6 +267,18 @@ fn finalize(
         None
     };
 
+    let data_complete_ns = (k > 0)
+        .then(|| {
+            let firsts: Vec<i64> = st
+                .data_arrivals
+                .iter()
+                .filter(|(pos, _)| (*pos as usize) < k)
+                .map(|(_, rx)| *rx)
+                .collect();
+            (firsts.len() == k).then(|| firsts.into_iter().max().unwrap())
+        })
+        .flatten();
+
     let is_valid = invalid == 0 && st.unverifiable == 0 && decode_ns.is_some();
 
     SetRow {
@@ -266,7 +288,10 @@ fn finalize(
         leader: st.leader,
         first_ns: st.first_ns.unwrap_or(st.created_ns),
         decode_ns,
+        data_complete_ns,
         last_ns: st.last_ns.unwrap_or(st.created_ns),
+        num_data: st.num_data,
+        num_coding: st.num_coding,
         n_data,
         n_code,
         expected_total,
@@ -291,6 +316,8 @@ mod tests {
             packet_index: 0,
             provider,
             rx_unix_ns: rx,
+            src: std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
+            dst: std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
             slot,
             fec_set_index: fec,
             shred_index: fec + pos,
@@ -483,6 +510,29 @@ mod tests {
         let r = &rows[0];
         assert!(r.is_valid);
         assert_eq!(r.decode_ns, Some(1002), "decodable at the 3rd data shred, not when k was revealed");
+    }
+
+    #[test]
+    fn data_complete_ns_waits_for_every_data_shred_while_decode_ns_may_use_coding() {
+        let mut agg = Aggregator::new(10);
+        agg.ingest(&with_leader(coding(0, 9, 0, 0, 1_000, 0xC0, 2)));
+        agg.ingest(&with_leader(shred(0, 9, 0, 0, 1_100, 0xD0)));
+        agg.ingest(&with_leader(shred(0, 9, 0, 1, 1_500, 0xD1)));
+        let r = &agg.harvest(true)[0];
+        assert_eq!(r.decode_ns, Some(1_100), "coding + one data shred reach k = 2");
+        assert_eq!(r.data_complete_ns, Some(1_500), "the second data shred completes the data");
+        assert_eq!((r.num_data, r.num_coding), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn data_complete_ns_is_none_while_a_data_shred_is_missing() {
+        let mut agg = Aggregator::new(10);
+        agg.ingest(&with_leader(coding(0, 9, 0, 0, 1_000, 0xC0, 2)));
+        agg.ingest(&with_leader(coding(0, 9, 0, 1, 1_050, 0xC1, 2)));
+        agg.ingest(&with_leader(shred(0, 9, 0, 0, 1_100, 0xD0)));
+        let r = &agg.harvest(true)[0];
+        assert!(r.decode_ns.is_some());
+        assert_eq!(r.data_complete_ns, None);
     }
 
     #[test]

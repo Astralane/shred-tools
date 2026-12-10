@@ -3,19 +3,27 @@ rpc:
   url: "https://api.mainnet-beta.solana.com"
 
 bind_ip: "0.0.0.0"
-listen_ports: [20001, 20002]
 
+# Your id with the operator you're investigating with (e.g. your shreds-hub API key id,
+# never the key itself). Stored on every exported row and in the manifest.
+client_id: null
+
+# One socket per distinct provider `port`. `ips` narrows a provider to those senders on its
+# port, so several providers can share one port.
 providers:
   - name: alpha
     port: 20001
+    # Echo goes to <sender ip>:echo_port by default; set this only if the responder is elsewhere.
+    # echo: "203.0.113.9:20010"
   - name: beta
     port: 20002
     ips: ["203.0.113.8"]
   - name: gamma
+    port: 20002
     ips: ["203.0.113.7"]
 
 output_dir: "./out"
-rotate_secs: 600
+rotate_secs: 600   # seal a part every N seconds; the run still ends as one zip
 export:
   mode: zip
   postgres:
@@ -38,6 +46,12 @@ fec_max_wait_slots: 10
 shred_version: null
 live_secs: 10
 ping_secs: 30
+echo_probes: 10
+# shreds-hub echo port probed on each sender IP; unanswered -> ICMP ping. 0 = ICMP only.
+echo_port: 20010
+clock_secs: 10
+# Rebuild transactions from the shreds even with no grpc_sources (records data_sets).
+local_deshred: false
 
 grpc_sources:
   - name: regular-geyser

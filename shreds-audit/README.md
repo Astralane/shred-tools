@@ -4,7 +4,7 @@ Find out which of your Solana shred providers is fastest — and prove that ever
 shred they send you is genuinely signed by the slot leader.
 
 You run `shred-audit` on your own machine and point one or more providers at it
-(each on its own UDP port, or identified by source IP). It listens, times every
+(each on its own UDP port, or sharing one and told apart by source IP). It listens, times every
 packet the instant it arrives, checks each shred's signature, and writes a `.zip`
 report you can open in any Parquet tool to compare providers side by side.
 
@@ -48,9 +48,9 @@ cp config.example.yaml config.yaml
 
 Open `config.yaml` in any editor. Two things need to match your setup:
 
-- `listen_ports` — the UDP ports you receive on, one per provider.
 - `providers` — one entry per provider: a name you choose, and the port that
-  provider sends to.
+  provider sends to. The tool listens on every provider port; there is no separate
+  port list.
 
 Everything else in the example is optional and set to its default, except
 `grpc_sources`: its entries point at placeholder URLs, so delete them unless you
@@ -59,7 +59,6 @@ file:
 
 ```yaml
 rpc_url: "https://api.mainnet-beta.solana.com"
-listen_ports: [20001, 20002]
 providers:
   - name: alpha
     port: 20001
@@ -103,8 +102,8 @@ ls out/*.zip
 ```
 
 Send that `shred-audit-<timestamp>-<hostname>.zip` to the Astralane team — it is
-the whole result. Inside are the timing tables and a `manifest.json` describing
-the run: hostname, provider names and IPs, and the `rpc_url` you configured. No
+the whole result, however long the run was. Inside are the timing tables and, per
+10-minute part, a `manifest.json` describing it: hostname, provider names and IPs, and the `rpc_url` you configured. No
 auth tokens, and your `config.yaml` is not included.
 
 </details>
@@ -174,24 +173,24 @@ cp config.example.yaml config.yaml
 ```
 
 The example file lists every setting with its default value. The core of
-it is: give each provider its own UDP port (or identify it by source IP), and
-list every port under `listen_ports`.
+it is: give each provider the UDP port it sends to. The tool listens on each
+distinct port once. Providers that share a port are told apart by `ips`.
 
 ```yaml
 rpc_url: "https://api.mainnet-beta.solana.com"   # only used to look up who the leader is
-listen_ports: [20001, 20002]                     # every UDP port to listen on
 
 providers:
   - name: alpha
-    port: 20001                # match anything arriving on this port
+    port: 20001                # anything arriving on this port
   - name: beta
-    ips: ["203.0.113.7"]       # or match by the source IP it sends from
+    port: 20002
+    ips: ["203.0.113.7"]       # only this sender on this port
   - name: gamma
     port: 20002
-    ips: ["203.0.113.8"]       # or both: only this sender on this port
+    ips: ["203.0.113.8"]       # another sender sharing the same port
 
 output_dir: "./out"            # where reports are written
-rotate_secs: 600               # start a fresh report every N seconds (0 = one at exit)
+rotate_secs: 600               # seal a part every N seconds; all parts end up in one file at exit
 ```
 
 Match by port alone only when the port has a single sender. If several machines
@@ -402,13 +401,35 @@ next to the Postgres aggregates:
 
 | table | one row per | default retention |
 |---|---|---|
-| `fec_sets` | provider × FEC set, with leader, `first_ns`, `decode_ns`, `last_ns`, counts | `sets_retention_days: 30` |
-| `shreds` | provider × received shred, with the kernel `rx_ns` | `shreds_retention_days: 3` |
+| `fec_sets` | provider × FEC set: leader, `first_ns`, `decode_ns`, `data_complete_ns`, `last_ns`, `num_data`/`num_coding`, counts | `sets_retention_days: 30` |
+| `shreds` | provider × received shred: kernel `rx_ns`, position in the set, `num_data`/`num_coding`, data-complete / last-in-slot flags, sender `src_ip:src_port`, local `dst_ip:dst_port`, a 16-bit `payload_tag` (a different tag on the same shred key = a different payload, not a resend) | `shreds_retention_days: 3` |
+| `data_sets` | provider × data set rebuilt by the local deshred: slot, `start_index`/`end_index`, txs, rx of the completing shred, decode finish, CPU time, whether Reed-Solomon ran | `sets_retention_days` |
+| `txns` | transaction × source (as `transactions.parquet`, plus `data_set_start`); the signature is kept as `sig_prefix`, its first 8 bytes read as a little-endian UInt64, because a full signature costs ~64 bytes a row | `shreds_retention_days` |
+| `pings` | ICMP round, run only when echo went unanswered: `reason` (`echo_unanswered` / `echo_off`), sent / received / min / avg / max | `sets_retention_days` |
+| `echo` | UDP echo probe to a provider sender IP (port `echo_port`, or the provider's `echo`): RTT and clock offset | `sets_retention_days` |
+| `clock` | sample of this host's clock-discipline state (`adjtimex`) | `sets_retention_days` |
+| `counters` | counter × 15 s interval (deltas), including `ch_rows_lost` | `sets_retention_days` |
 
 Retention is a ClickHouse TTL, re-applied from the config on every start (`0` keeps
-everything). Measured on four providers: about 9 bytes per shred row and 25 bytes per
-set row on disk, i.e. roughly 12 GB/day of shreds and 0.5 GB/day of sets, so the
-defaults settle near 50 GB. Set `shreds: false` to keep only the sets.
+everything). Measured on five providers (~3.25k shreds/s each): 3.8 bytes per shred row for the
+timing columns, plus up to ~2 for `payload_tag` (the addresses repeat and compress to almost
+nothing), and 14 bytes per set row. That is roughly 6–8 GB/day of shreds and 0.6 GB/day of sets.
+Set `shreds: false` to keep only the sets. Tables created by older versions are upgraded in
+place (new columns are added), but keep their old, larger `ts` column (`DateTime64(9)`, about
+5 bytes per row more); drop and recreate them to get the smaller layout.
+
+An insert that fails is retried three times. Anything still not written — or dropped because
+the writer fell behind — is counted in `ch_batches_dropped`, `ch_batches_failed` and
+`ch_rows_lost` (manifest and `counters` table): those are holes in ClickHouse, not shreds a
+provider failed to send.
+
+`fec_union(minutes=N)` is the FEC set as this host could have decoded it from **all** providers
+combined (k-th distinct position across everyone), with the provider that delivered first:
+
+```sql
+SELECT quantile(0.5)((decode_ns - first_ns) / 1000) AS p50_fill_us
+FROM shred_audit.fec_union(minutes = 10);
+```
 
 `shred_pairs(minutes=N)` is a parameterized view with the arrival difference of the
 same shred between every two providers over the last N minutes:
@@ -428,9 +449,41 @@ No contact point is provisioned — add yours in Grafana (Alerting → Contact
 points). The tables are documented in `src/filters/schema.sql`; all rows are
 per-window or per-slot deltas, so `SUM` them over a range.
 
+### Investigating latency with your shreds-hub operator
+
+To have your numbers matched against the hub's own records:
+
+1. Set `client_id` to the id your operator gave you (your API key **id**, never the key).
+2. Nothing to configure for echo: every `ping_secs` the tool sends up to `echo_probes` small UDP
+   probes to port `echo_port` (20010, shreds-hub's echo responder) on each provider sender IP.
+   The hub replies with its own receive and send timestamps, so each probe gives the network RTT
+   with the hub's turnaround taken out, plus the **clock offset between the hub and this host**.
+   That offset is what makes the hub's send times and your receive times comparable. If the
+   responder lives elsewhere, set `echo: "<ip>:<port>"` on the provider. A sender that leaves
+   three probes in a row unanswered is pinged over ICMP for that round instead, and the
+   manifest says so: `provider_pings[].method` is `echo`, `icmp` or `none` per IP, and a note
+   lists every shred provider left without a clock offset. Open UDP 20010 outbound.
+3. Keep the clock disciplined (chrony, or ptp4l + phc2sys). The tool samples the kernel's
+   discipline state every `clock_secs` and warns in the manifest notes if the clock is
+   unsynced or its estimated error is above 1 ms.
+4. Run with `--dump-shreds` (zip) or ClickHouse export. Add the hub's deshred endpoint as a
+   `grpc_sources` entry with `mode: deshred`, or set `local_deshred: true`, so data sets
+   and transactions are recorded too.
+
+Shreds are matched on `(slot, fec_set_index, is_code, shred_index)`. Data sets are matched on
+`(slot, start_index)`, which is the `completed_data_set_starting_shred_index` of the hub's
+deshred messages; transactions are matched on the signature.
+
 ## The report
 
-Each run writes `shred-audit-<timestamp>-<hostname>.zip` containing:
+Each run writes **one** file, `shred-audit-<timestamp>-<hostname>.zip`. While it runs, every
+`rotate_secs` window is sealed as a part under `out/.parts-<id>/`, which bounds memory and keeps
+finished windows safe on disk. At exit the parts are copied into the one file as `part-000/`,
+`part-001/`, … with a `run.json` at the top listing them. If the run is killed before that,
+the next start bundles the parts it left behind. Read a table across the whole run with a glob,
+for example `SELECT * FROM 'part-*/fec_sets.parquet'` in DuckDB after unzipping.
+
+Each `part-NNN/` contains:
 
 - **`manifest.json`** — details about the run, plus a **`notes`** section listing
   any data-quality caveats. **Always read the notes** — they tell you if a
@@ -438,14 +491,28 @@ Each run writes `shred-audit-<timestamp>-<hostname>.zip` containing:
   **`provider_shreds`** section breaks the raw shreds down per provider: parsed,
   malformed, wrong version, unsupported variant, no merkle root, no leader, bad
   signature, stripped proof, the `invalid_sig` / `invalid_data` /
-  `invalid_unknown` split, and — with `grpc_sources` configured — the
-  `deshred_*` reconstruction counters.
+  `invalid_unknown` split, delivery (`fec_sets`, `fec_sets_decodable`, `shreds_missed`,
+  `shreds_duplicated`, `missed_pct`, which includes this host's own drops), and — with `grpc_sources` configured — the
+  `deshred_*` reconstruction counters. **`unmatched_senders`** lists the `(sender ip, local port)`
+  pairs whose traffic matched no provider, largest first: usually a provider IP missing from
+  its `ips`. The same delivery table and the top unmatched senders are printed at exit.
 - **`fec_sets.parquet`** — one row per (provider, slot, FEC set) with timing,
   delivery counts, and validity. This is the table you compare providers on.
 - **`shreds.parquet`** — one row per shred, only present if you passed
-  `--dump-shreds`.
+  `--dump-shreds`. `payload_tag` is the top 16 bits of the payload's FNV-1a hash, the same
+  tag the hub stores, so a different tag on the same shred key is a different payload.
+  `data_hash` is filled only for shreds that did not verify, which is when it is needed to
+  tell a broken proof from altered content.
 - **`transactions.parquet`** — one row per (transaction, source), only present if
   you passed `--dump-txns`. See below.
+- **`data_sets.parquet`** — one row per (provider, data set) the local deshred rebuilt:
+  `complete_rx_ns` (arrival of the shred that completed it), `decoded_ns`, `decode_cpu_ns`,
+  `recovered`. Present when the local deshred runs (`grpc_sources` or `local_deshred: true`).
+- **`probes.jsonl`** — one JSON object per line, told apart by `kind`: `echo` (UDP echo probe
+  with hub timestamps, `rtt_ns`, `offset_ns`; a lost probe has them null), `ping` (ICMP round,
+  with loss, only for an IP whose echo went unanswered; `reason` says why), `clock` (kernel
+  clock-discipline sample). The per-IP outcome of the latest round is in the manifest's
+  `provider_pings`: `method` (`echo` / `icmp` / `none`), `echo_target`, `rtt_ms`, `offset_ns`.
 
 Load the Parquet files into whatever you like — DuckDB, pandas, Polars, a
 spreadsheet importer — and compare. The columns that matter most:
@@ -459,6 +526,8 @@ spreadsheet importer — and compare. The columns that matter most:
 | `invalid_sig` | sent the leader's real data behind a broken proof |
 | `invalid_data` | sent data the leader never signed (**a red flag**) |
 | `missed` | shreds the set expected but this provider didn't deliver |
+| `data_complete_ns` | when every data shred had arrived: usable with no Reed-Solomon recovery |
+| `num_data`, `num_coding` | the set's shape, as the shreds declared it |
 
 Timing only ever counts *good* shreds — a provider can't look fast by spraying
 garbage early, because invalid or duplicate shreds never move its timestamps.

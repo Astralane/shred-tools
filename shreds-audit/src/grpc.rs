@@ -294,6 +294,7 @@ fn hit(
         version: None,
         message_size: Some(tx.encoded_len() as u32),
         connection_id: Some(connection_id),
+        data_set_start: None,
     };
     Some((sig, slot, meta))
 }
@@ -315,7 +316,9 @@ fn deshred_hit(
 ) -> Option<([u8; 64], u64, TxnMeta)> {
     let info = tx_msg.transaction.as_ref()?;
     let tx = info.transaction.as_ref()?;
-    hit(tx, info.is_vote, tx_msg.slot, created_at_ns, connection_id)
+    let (sig, slot, mut meta) = hit(tx, info.is_vote, tx_msg.slot, created_at_ns, connection_id)?;
+    meta.data_set_start = Some(info.completed_data_set_starting_shred_index);
+    Some((sig, slot, meta))
 }
 
 fn proto_view(

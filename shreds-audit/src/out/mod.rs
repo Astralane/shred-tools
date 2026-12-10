@@ -12,6 +12,7 @@ use crate::{
     config::{Config, ExportMode},
     registry::Registry,
     sigreg::{SourceKind, TxnRow},
+    telemetry::TelemetryBatch,
     verify::VerifiedShred,
 };
 
@@ -21,6 +22,7 @@ pub use manifest::{
     build_manifest, Counters, Manifest, ProviderPing, TxnCompareSummary, TxnSource, VERSION,
 };
 pub use pg::{connection_url, PgSink};
+pub(crate) use pg::counter_deltas;
 
 #[allow(clippy::large_enum_variant)]
 pub enum Sink {
@@ -83,6 +85,13 @@ impl Sink {
         }
     }
 
+    pub fn write_telemetry(&mut self, reg: &Registry, t: &TelemetryBatch) -> Result<()> {
+        match self {
+            Sink::Zip(z) => z.write_telemetry(reg, t),
+            Sink::Pg(_) | Sink::Off => Ok(()),
+        }
+    }
+
     pub fn rotate(&mut self, manifest: Manifest) -> Result<Option<PathBuf>> {
         match self {
             Sink::Zip(z) => z.rotate(manifest).map(Some),
@@ -131,14 +140,28 @@ pub struct WindowStats {
     pub invalid_sig: u64,
     pub invalid_data: u64,
     pub invalid_unknown: u64,
-    pub providers: Vec<ProviderInvalid>,
+    pub providers: Vec<ProviderSets>,
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct ProviderInvalid {
+pub struct ProviderSets {
     pub invalid_sig: u64,
     pub invalid_data: u64,
     pub invalid_unknown: u64,
+    pub sets: u64,
+    /// Sets that reached `num_data` distinct valid shreds.
+    pub decodable: u64,
+    pub received: u64,
+    pub missed: u64,
+    pub duplicated: u64,
+}
+
+impl ProviderSets {
+    /// Missed shreds as a share of every shred the provider owed in the sets it was seen in.
+    pub fn missed_pct(&self) -> Option<f64> {
+        let owed = self.received + self.missed;
+        (owed > 0).then(|| 100.0 * self.missed as f64 / owed as f64)
+    }
 }
 
 impl Default for WindowStats {
@@ -167,12 +190,17 @@ impl WindowStats {
             self.invalid_unknown += r.invalid_unknown as u64;
             let index = r.provider as usize;
             if index >= self.providers.len() {
-                self.providers.resize(index + 1, ProviderInvalid::default());
+                self.providers.resize(index + 1, ProviderSets::default());
             }
             let provider = &mut self.providers[index];
             provider.invalid_sig += r.invalid_sig as u64;
             provider.invalid_data += r.invalid_data as u64;
             provider.invalid_unknown += r.invalid_unknown as u64;
+            provider.sets += 1;
+            provider.decodable += r.decode_ns.is_some() as u64;
+            provider.received += (r.n_data + r.n_code) as u64;
+            provider.missed += r.missed as u64;
+            provider.duplicated += r.duplicated as u64;
         }
     }
 
@@ -217,6 +245,9 @@ mod tests {
             leader: None,
             first_ns: 0,
             decode_ns: None,
+            data_complete_ns: None,
+            num_data: None,
+            num_coding: None,
             last_ns: 0,
             n_data: 0,
             n_code: 0,
@@ -257,8 +288,23 @@ mod tests {
         let mut s = WindowStats::default();
         s.observe_sets(&[set_row(1_000, 1, 0, 0), other]);
 
-        let counts = |p: &ProviderInvalid| (p.invalid_sig, p.invalid_data, p.invalid_unknown);
+        let counts = |p: &ProviderSets| (p.invalid_sig, p.invalid_data, p.invalid_unknown);
         assert_eq!(s.providers.iter().map(counts).collect::<Vec<_>>(), [(1, 0, 0), (0, 0, 0), (0, 4, 0)]);
+    }
+
+    #[test]
+    fn window_stats_count_delivery_per_provider() {
+        let mut a = set_row(1, 0, 0, 0);
+        (a.n_data, a.n_code, a.missed, a.duplicated, a.decode_ns) = (30, 30, 4, 2, Some(5));
+        let mut b = set_row(2, 0, 0, 0);
+        (b.n_data, b.n_code, b.missed) = (10, 0, 54);
+        let mut s = WindowStats::default();
+        s.observe_sets(&[a, b]);
+
+        let p = s.providers[0];
+        assert_eq!((p.sets, p.decodable, p.received, p.missed, p.duplicated), (2, 1, 70, 58, 2));
+        assert!((p.missed_pct().unwrap() - 100.0 * 58.0 / 128.0).abs() < 1e-9);
+        assert_eq!(ProviderSets::default().missed_pct(), None);
     }
 
     #[test]

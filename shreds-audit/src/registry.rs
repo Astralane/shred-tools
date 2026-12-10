@@ -11,7 +11,6 @@ pub struct Registry {
     names: Vec<String>,
     by_ip_port: AHashMap<(Ipv4Addr, u16), ProviderId>,
     by_port: AHashMap<u16, ProviderId>,
-    by_ip: AHashMap<Ipv4Addr, ProviderId>,
 }
 
 impl Registry {
@@ -19,26 +18,15 @@ impl Registry {
         let mut names = Vec::with_capacity(cfg.providers.len());
         let mut by_ip_port = AHashMap::new();
         let mut by_port = AHashMap::new();
-        let mut by_ip = AHashMap::new();
 
         for (idx, p) in cfg.providers.iter().enumerate() {
             let id = idx as ProviderId;
             names.push(p.name.clone());
-            match (p.port, p.ips.is_empty()) {
-                (Some(port), false) => {
-                    for ip in &p.ips {
-                        by_ip_port.insert((*ip, port), id);
-                    }
-                }
-                (Some(port), true) => {
-                    by_port.insert(port, id);
-                }
-                (None, false) => {
-                    for ip in &p.ips {
-                        by_ip.insert(*ip, id);
-                    }
-                }
-                (None, true) => unreachable!("rejected by Config::validate"),
+            if p.ips.is_empty() {
+                by_port.insert(p.port, id);
+            }
+            for ip in &p.ips {
+                by_ip_port.insert((*ip, p.port), id);
             }
         }
 
@@ -46,7 +34,6 @@ impl Registry {
             names,
             by_ip_port,
             by_port,
-            by_ip,
         }
     }
 
@@ -55,7 +42,6 @@ impl Registry {
         self.by_ip_port
             .get(&(src_ip, dst_port))
             .or_else(|| self.by_port.get(&dst_port))
-            .or_else(|| self.by_ip.get(&src_ip))
             .copied()
     }
 
@@ -83,7 +69,6 @@ mod tests {
             rpc: None,
             onchain_rpc: None,
             filter_rotation: Default::default(),
-            listen_ports: vec![1, 2, 3],
             bind_ip: Ipv4Addr::UNSPECIFIED,
             providers,
             output_dir: "./out".into(),
@@ -99,27 +84,35 @@ mod tests {
             onchain_sample_secs: 5,
             onchain_rpc_url: None,
             onchain_lag_slots: 32,
+            client_id: None,
+            local_deshred: false,
+            echo_probes: 10,
+            echo_port: 20010,
+            clock_secs: 10,
         }
     }
 
     #[test]
-    fn ip_port_beats_port_beats_ip() {
+    fn ip_port_beats_port() {
         let a: Ipv4Addr = "10.0.0.1".parse().unwrap();
         let r = Registry::build(&cfg(vec![
-            ProviderCfg { name: "both".into(), port: Some(1), ips: vec![a] },
-            ProviderCfg { name: "port".into(), port: Some(1), ips: vec![] },
-            ProviderCfg { name: "ip".into(), port: None, ips: vec![a] },
+            ProviderCfg { name: "both".into(), port: 1, ips: vec![a], echo: None },
+            ProviderCfg { name: "port".into(), port: 1, ips: vec![], echo: None },
         ]));
         assert_eq!(r.name(r.resolve(a, 1).unwrap()), "both");
         assert_eq!(r.name(r.resolve("10.0.0.9".parse().unwrap(), 1).unwrap()), "port");
-        assert_eq!(r.name(r.resolve(a, 2).unwrap()), "ip");
-        assert!(r.resolve("10.0.0.9".parse().unwrap(), 2).is_none());
+        assert!(r.resolve(a, 2).is_none());
     }
 
     #[test]
-    fn port_pinned_to_unbound_port_is_rejected() {
-        let mut c = cfg(vec![ProviderCfg { name: "x".into(), port: Some(9999), ips: vec![] }]);
-        c.listen_ports = vec![1];
-        assert!(c.validate().is_err());
+    fn listen_ports_are_every_provider_port_once() {
+        let a: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let b: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let c = cfg(vec![
+            ProviderCfg { name: "x".into(), port: 20012, ips: vec![a], echo: None },
+            ProviderCfg { name: "y".into(), port: 20011, ips: vec![b], echo: None },
+            ProviderCfg { name: "z".into(), port: 20012, ips: vec![b], echo: None },
+        ]);
+        assert_eq!(c.listen_ports(), vec![20011, 20012]);
     }
 }

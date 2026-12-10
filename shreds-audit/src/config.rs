@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -14,10 +14,6 @@ pub struct Config {
 
     #[serde(default)]
     pub rpc: Option<RpcCfg>,
-
-    /// A provider without `port` is matched on source IP across all of these.
-    #[serde(default)]
-    pub listen_ports: Vec<u16>,
 
     #[serde(default = "default_bind_ip")]
     pub bind_ip: Ipv4Addr,
@@ -72,6 +68,29 @@ pub struct Config {
 
     #[serde(default = "default_onchain_lag_slots")]
     pub onchain_lag_slots: u64,
+
+    /// Who runs this capture (e.g. the shreds-hub API key id). Stored on every exported
+    /// row so the operator can join it with their own records.
+    #[serde(default)]
+    pub client_id: Option<String>,
+
+    /// Rebuild transactions from the shred feeds even with no `grpc_sources`, so data-set
+    /// decode timings are recorded.
+    #[serde(default)]
+    pub local_deshred: bool,
+
+    /// UDP echo probes sent to each provider sender IP per round.
+    #[serde(default = "default_echo_probes")]
+    pub echo_probes: u32,
+
+    /// shreds-hub echo port, probed on every provider sender IP. A sender that does not answer
+    /// is pinged over ICMP instead. 0 = ICMP only.
+    #[serde(default = "default_echo_port")]
+    pub echo_port: u16,
+
+    /// Seconds between clock-discipline samples (adjtimex). 0 falls back to 10.
+    #[serde(default = "default_clock_secs")]
+    pub clock_secs: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -229,10 +248,12 @@ impl FilterRotationCfg {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ProviderCfg {
     pub name: String,
-    #[serde(default)]
-    pub port: Option<u16>,
+    pub port: u16,
     #[serde(default)]
     pub ips: Vec<Ipv4Addr>,
+    /// The provider's UDP echo responder (shreds-hub `probe_echo`, port 20010).
+    #[serde(default)]
+    pub echo: Option<SocketAddrV4>,
 }
 
 fn default_bind_ip() -> Ipv4Addr {
@@ -248,6 +269,15 @@ fn default_max_wait_slots() -> u64 {
     10
 }
 fn default_live_secs() -> u64 {
+    10
+}
+fn default_echo_probes() -> u32 {
+    10
+}
+fn default_echo_port() -> u16 {
+    20010
+}
+fn default_clock_secs() -> u64 {
     10
 }
 fn default_ping_secs() -> u64 {
@@ -304,6 +334,14 @@ fn endpoint(rpc: &Option<RpcCfg>, url: &Option<String>, key: &str) -> Result<Opt
 }
 
 impl Config {
+    /// Every UDP port a provider sends to, sorted, each once.
+    pub fn listen_ports(&self) -> Vec<u16> {
+        let mut ports: Vec<u16> = self.providers.iter().map(|p| p.port).collect();
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
     pub fn load(path: &str) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
         let mut cfg: Config = serde_yaml::from_str(&raw)?;
@@ -350,32 +388,25 @@ impl Config {
             bail!("config: `providers` and `grpc_sources` are empty");
         }
 
-        if self.listen_ports.is_empty() {
-            for port in self.providers.iter().filter_map(|p| p.port) {
-                if !self.listen_ports.contains(&port) {
-                    self.listen_ports.push(port);
+        for p in &self.providers {
+            if p.port == 0 {
+                bail!("provider `{}`: `port` must be the UDP port its shreds arrive on", p.name);
+            }
+        }
+        let mut seen = HashSet::new();
+        for p in &self.providers {
+            if p.ips.is_empty() {
+                if let Some(other) = self.providers.iter().find(|o| o.port == p.port && o.name != p.name && o.ips.is_empty()) {
+                    bail!(
+                        "providers `{}` and `{}` share port {} with no `ips` to tell them apart",
+                        p.name, other.name, p.port
+                    );
                 }
             }
-        }
-
-        if !self.providers.is_empty() && self.listen_ports.is_empty() {
-            bail!("config: `providers` is configured but `listen_ports` is empty and cannot be deduced");
-        }
-
-        for p in &self.providers {
-            if p.port.is_none() && p.ips.is_empty() {
-                bail!(
-                    "provider `{}` has neither `port` nor `ips` — it can never match a packet",
-                    p.name
-                );
-            }
-            if let Some(port) = p.port.filter(|port| !self.listen_ports.contains(port)) {
-                bail!(
-                    "provider `{}` is pinned to port {} which is not in `listen_ports` {:?}",
-                    p.name,
-                    port,
-                    self.listen_ports
-                );
+            for ip in &p.ips {
+                if !seen.insert((*ip, p.port)) {
+                    bail!("provider `{}`: {ip}:{} is claimed by another provider", p.name, p.port);
+                }
             }
         }
         let mut names = HashSet::new();
@@ -456,7 +487,6 @@ mod tests {
         let yaml = format!(
             r#"
 rpc_url: http://localhost:8899
-listen_ports: [20001]
 providers:
   - name: shreds
     port: 20001
@@ -526,7 +556,6 @@ grpc_sources:
     fn a_sampling_interval_can_be_set() {
         let yaml = r#"
 rpc_url: http://localhost:8899
-listen_ports: [20001]
 providers:
   - name: shreds
     port: 20001
@@ -541,7 +570,6 @@ onchain_sample_secs: 30
     fn a_zero_sampling_interval_is_rejected() {
         let yaml = r#"
 rpc_url: http://localhost:8899
-listen_ports: [20001]
 providers:
   - name: shreds
     port: 20001
@@ -556,7 +584,6 @@ onchain_sample_secs: 0
     fn sampling_too_close_to_the_tip_is_rejected() {
         let yaml = r#"
 rpc_url: http://localhost:8899
-listen_ports: [20001]
 providers:
   - name: shreds
     port: 20001
@@ -571,7 +598,6 @@ onchain_lag_slots: 2
     fn a_disabled_audit_does_not_police_its_own_settings() {
         let yaml = r#"
 rpc_url: http://localhost:8899
-listen_ports: [20001]
 providers:
   - name: shreds
     port: 20001
@@ -587,7 +613,6 @@ onchain_sample_secs: 0
     fn a_dedicated_onchain_endpoint_overrides_rpc_url() {
         let yaml = r#"
 rpc_url: http://localhost:8899
-listen_ports: [20001]
 providers:
   - name: shreds
     port: 20001
@@ -623,7 +648,7 @@ onchain_rpc_url: http://my-node:8899
         let mut cfg: Config = serde_yaml::from_str(yaml).unwrap();
         cfg.validate().unwrap();
         assert!(cfg.providers.is_empty());
-        assert!(cfg.listen_ports.is_empty());
+        assert!(cfg.listen_ports().is_empty());
     }
 
     #[test]
@@ -637,33 +662,48 @@ onchain_rpc_url: http://my-node:8899
     }
 
     #[test]
-    fn providers_with_port_auto_infers_listen_ports() {
+    fn listen_ports_come_from_provider_ports() {
         let yaml = r#"
             rpc_url: http://localhost:8899
             providers:
               - name: shreds1
                 port: 20001
+                ips: [10.0.0.1]
               - name: shreds2
                 port: 20002
               - name: shreds3
                 port: 20001
+                ips: [10.0.0.3]
         "#;
         let mut cfg: Config = serde_yaml::from_str(yaml).unwrap();
         cfg.validate().unwrap();
-        assert_eq!(cfg.listen_ports, vec![20001, 20002]);
+        assert_eq!(cfg.listen_ports(), vec![20001, 20002]);
     }
 
     #[test]
-    fn ip_only_providers_without_listen_ports_is_rejected() {
+    fn a_provider_without_port_is_rejected() {
         let yaml = r#"
             rpc_url: http://localhost:8899
             providers:
               - name: shreds
                 ips: [127.0.0.1]
         "#;
+        let err = serde_yaml::from_str::<Config>(yaml).err().unwrap();
+        assert!(err.to_string().contains("port"), "{err}");
+    }
+
+    #[test]
+    fn two_ipless_providers_on_one_port_are_rejected() {
+        let yaml = r#"
+            rpc_url: http://localhost:8899
+            providers:
+              - name: a
+                port: 20001
+              - name: b
+                port: 20001
+        "#;
         let mut cfg: Config = serde_yaml::from_str(yaml).unwrap();
-        let err = cfg.validate().unwrap_err();
-        assert!(err.to_string().contains("listen_ports` is empty and cannot be deduced"));
+        assert!(cfg.validate().unwrap_err().to_string().contains("share port 20001"));
     }
 
     fn parse_full(yaml: &str) -> Result<Config> {

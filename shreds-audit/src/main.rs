@@ -12,6 +12,7 @@ mod registry;
 mod rpc;
 mod rx;
 mod sigreg;
+mod telemetry;
 mod tui;
 mod txncmp;
 mod verification;
@@ -38,12 +39,13 @@ use crate::{
     config::{Config, ExportMode},
     leader::LeaderSchedule,
     live::LiveStats,
-    out::{build_manifest, Sink, TxnCompareSummary, WindowStats, VERSION},
+    out::{build_manifest, counter_deltas, Counters, Sink, TxnCompareSummary, WindowStats, VERSION},
     registry::Registry,
     rx::RxStats,
+    telemetry::Telemetry,
     tui::Tui,
     txncmp::TxnCompare,
-    verify::{verify_chunk, VerifiedShred, VerifyStats},
+    verify::{verify_chunk, SigCache, VerifiedShred, VerifyStats},
 };
 
 #[derive(Parser)]
@@ -88,7 +90,7 @@ fn main() -> Result<()> {
     eprintln!(
         "shred-audit {VERSION}: {} providers, ports {:?}, {} verify threads, export {}",
         registry.len(),
-        cfg.listen_ports,
+        cfg.listen_ports(),
         cfg.verify_thread_count(),
         export_mode.label(),
     );
@@ -135,7 +137,7 @@ fn main() -> Result<()> {
 
     let rx_handles = rx::spawn_receivers(
         cfg.bind_ip,
-        &cfg.listen_ports,
+        &cfg.listen_ports(),
         registry.clone(),
         netmon.clone(),
         tx.clone(),
@@ -144,29 +146,32 @@ fn main() -> Result<()> {
     )
     .context("binding sockets")?;
     // With no sockets (gRPC-only) nothing else holds a sender; keep the channel open.
-    let keep_tx = cfg.listen_ports.is_empty().then_some(tx);
+    let keep_tx = cfg.providers.is_empty().then_some(tx);
 
-    pinger::spawn(netmon.clone(), cfg.clone(), exit.clone());
+    let telemetry = Arc::new(Telemetry::default());
+    pinger::spawn(netmon.clone(), cfg.clone(), telemetry.clone(), exit.clone());
 
     let mut vstats = VerifyStats::default();
+    let mut sig_cache = SigCache::default();
     let mut aggregator = Aggregator::new(cfg.fec_max_wait_slots);
 
     let filter_db = match export_mode {
         ExportMode::Postgres => Some(out::connection_url(&cfg.export.postgres)?),
         _ => None,
     };
-    let mut txn_compare = TxnCompare::start(&cfg, args.dump_txns, filter_db)?;
+    let txn_rows = args.dump_txns || cfg.export.clickhouse.enabled;
+    let mut txn_compare = TxnCompare::start(&cfg, txn_rows, filter_db, telemetry.clone())?;
     if args.dump_txns && txn_compare.is_none() {
         eprintln!(
             "--dump-txns has no effect: transactions.parquet comes from the transaction \
-             comparison, and no `grpc_sources` are configured"
+             comparison, and neither `grpc_sources` nor `local_deshred: true` is configured"
         );
     }
     let dump_txns = args.dump_txns && txn_compare.is_some();
 
     let mut sink = Sink::open(&cfg, export_mode, &registry, args.dump_shreds, dump_txns)?;
     let mut ch = if cfg.export.clickhouse.enabled {
-        Some(out::ChSink::open(&cfg.export.clickhouse, &registry)?)
+        Some(out::ChSink::open(&cfg.export.clickhouse, &registry, cfg.client_id.as_deref())?)
     } else {
         None
     };
@@ -174,6 +179,8 @@ fn main() -> Result<()> {
     let flush_every = sink.flush_interval();
     let mut window_start = out::now_unix_ns();
     let mut stats = WindowStats::default();
+    // Never reset: the end-of-run summary covers the whole run, not the last window.
+    let mut run_sets = WindowStats::default();
 
     let started = Instant::now();
     let mut last_flush = Instant::now();
@@ -185,6 +192,9 @@ fn main() -> Result<()> {
     let mut last_sched_check = Instant::now();
     let mut last_draw = Instant::now();
     let mut last_live = Instant::now();
+    let mut last_telemetry = Instant::now();
+    let mut last_ch_counters = Instant::now();
+    let mut ch_prev_counters: Option<Counters> = None;
     // Refreshed on a timer; recomputing it walks the whole signature set.
     let mut txn_snap: Option<TxnCompareSummary> = txn_compare.as_ref().map(|tc| tc.snapshot());
     let mut archives: Vec<PathBuf> = Vec::new();
@@ -240,6 +250,7 @@ fn main() -> Result<()> {
                     txn_compare.as_ref(),
                     &schedule,
                     cfg.shred_version,
+                    &mut sig_cache,
                     &mut vstats,
                     &mut aggregator,
                 );
@@ -263,6 +274,7 @@ fn main() -> Result<()> {
                 window_rows.extend_from_slice(&rows);
             }
             stats.observe_sets(&rows);
+            run_sets.observe_sets(&rows);
             stats.rows_sets += sink.write_sets(&registry, &rows)?;
             if let Some(c) = ch.as_mut() {
                 c.write_sets(&rows);
@@ -286,7 +298,7 @@ fn main() -> Result<()> {
             if last_txn.elapsed() >= Duration::from_secs(2) {
                 last_txn = Instant::now();
                 txn_snap = Some(tc.snapshot());
-                write_txns(tc, &mut sink, &mut stats)?;
+                write_txns(tc, &mut sink, ch.as_mut(), &mut stats)?;
             }
         }
 
@@ -313,12 +325,29 @@ fn main() -> Result<()> {
             }
         }
 
+        if last_telemetry.elapsed() >= Duration::from_secs(1) {
+            last_telemetry = Instant::now();
+            write_telemetry(&telemetry, &registry, &mut sink, ch.as_mut())?;
+        }
+
+        if let Some(c) = ch.as_mut() {
+            if last_ch_counters.elapsed() >= Duration::from_secs(15) {
+                last_ch_counters = Instant::now();
+                let now = Counters::snapshot(
+                    &rx_stats, &vstats, &stats, aggregator.shreds_after_window(), txn_snap.as_ref(),
+                );
+                let prev = ch_prev_counters.take().unwrap_or_default();
+                c.write_counters(out::now_unix_ns(), &counter_deltas(&now, &prev));
+                ch_prev_counters = Some(now);
+            }
+        }
+
         if args.live && last_live.elapsed() >= Duration::from_secs(live_secs) {
             last_live = Instant::now();
             let manifest = build_manifest(
                 &WindowStats::from_sets(&window_rows), &cfg, &registry, &netmon, &schedule,
                 &rx_stats, &vstats, txn_snap.as_ref(), aggregator.shreds_after_window(),
-                window_start,
+                window_start, &telemetry,
             );
             if let Err(e) = sink.write_live(&registry, &window_rows, manifest) {
                 notify(tui.is_some(), &mut footer, format!("live snapshot failed: {e:#}"));
@@ -329,7 +358,7 @@ fn main() -> Result<()> {
             last_flush = Instant::now();
             let manifest = build_manifest(
                 &stats, &cfg, &registry, &netmon, &schedule, &rx_stats, &vstats,
-                txn_snap.as_ref(), aggregator.shreds_after_window(), window_start,
+                txn_snap.as_ref(), aggregator.shreds_after_window(), window_start, &telemetry,
             );
             sink.flush(&manifest)?;
         }
@@ -341,20 +370,21 @@ fn main() -> Result<()> {
                 live.ingest(&rows);
             }
             stats.observe_sets(&rows);
+            run_sets.observe_sets(&rows);
             stats.rows_sets += sink.write_sets(&registry, &rows)?;
             if let Some(c) = ch.as_mut() {
                 c.write_sets(&rows);
             }
             if let Some(tc) = &txn_compare {
-                write_txns(tc, &mut sink, &mut stats)?;
+                write_txns(tc, &mut sink, ch.as_mut(), &mut stats)?;
             }
+            write_telemetry(&telemetry, &registry, &mut sink, ch.as_mut())?;
             let manifest = build_manifest(
                 &stats, &cfg, &registry, &netmon, &schedule, &rx_stats, &vstats,
-                txn_snap.as_ref(), aggregator.shreds_after_window(), window_start,
+                txn_snap.as_ref(), aggregator.shreds_after_window(), window_start, &telemetry,
             );
             if let Some(path) = sink.rotate(manifest)? {
-                notify(tui.is_some(), &mut footer, format!("wrote {}", path.display()));
-                archives.push(path);
+                notify(tui.is_some(), &mut footer, format!("sealed {}", path.display()));
             }
 
             window_start = out::now_unix_ns();
@@ -377,6 +407,7 @@ fn main() -> Result<()> {
             txn_compare.as_ref(),
             &schedule,
             cfg.shred_version,
+            &mut sig_cache,
             &mut vstats,
             &mut aggregator,
         );
@@ -389,22 +420,31 @@ fn main() -> Result<()> {
     }
     let rows = aggregator.harvest(true);
     stats.observe_sets(&rows);
+    run_sets.observe_sets(&rows);
     stats.rows_sets += sink.write_sets(&registry, &rows)?;
-    if let Some(mut c) = ch.take() {
+    if let Some(c) = ch.as_mut() {
         c.write_sets(&rows);
-        c.close();
     }
     if let Some(tc) = txn_compare.as_mut() {
         tc.shutdown();
         txn_snap = Some(tc.final_snapshot());
-        write_txns(tc, &mut sink, &mut stats)?;
+        write_txns(tc, &mut sink, ch.as_mut(), &mut stats)?;
+    }
+    write_telemetry(&telemetry, &registry, &mut sink, ch.as_mut())?;
+    if let Some(mut c) = ch.take() {
+        let now = Counters::snapshot(
+            &rx_stats, &vstats, &stats, aggregator.shreds_after_window(), txn_snap.as_ref(),
+        );
+        let prev = ch_prev_counters.take().unwrap_or_default();
+        c.write_counters(out::now_unix_ns(), &counter_deltas(&now, &prev));
+        c.close();
     }
     // Refresh live.zip once more so it reflects the final state.
     if args.live {
         window_rows.extend_from_slice(&rows);
         let manifest = build_manifest(
             &WindowStats::from_sets(&window_rows), &cfg, &registry, &netmon, &schedule, &rx_stats,
-            &vstats, txn_snap.as_ref(), aggregator.shreds_after_window(), window_start,
+            &vstats, txn_snap.as_ref(), aggregator.shreds_after_window(), window_start, &telemetry,
         );
         if let Err(e) = sink.write_live(&registry, &window_rows, manifest) {
             eprintln!("final live snapshot failed: {e:#}");
@@ -412,14 +452,15 @@ fn main() -> Result<()> {
     }
     let manifest = build_manifest(
         &stats, &cfg, &registry, &netmon, &schedule, &rx_stats, &vstats, txn_snap.as_ref(),
-        aggregator.shreds_after_window(), window_start,
+        aggregator.shreds_after_window(), window_start, &telemetry,
     );
     if let Some(path) = sink.close(manifest)? {
         eprintln!("wrote {}", path.display());
         archives.push(path);
     }
 
-    report(&rx_stats, &vstats, &aggregator, &stats, registry.names(), txn_snap.as_ref());
+    report(&rx_stats, &vstats, &aggregator, &run_sets, registry.names(), txn_snap.as_ref());
+    summary(&rx_stats, &run_sets, registry.names());
 
     if let Some(tc) = txn_compare {
         tc.finish();
@@ -441,10 +482,11 @@ fn ingest(
     txn_compare: Option<&TxnCompare>,
     schedule: &LeaderSchedule,
     shred_version: Option<u16>,
+    sig_cache: &mut SigCache,
     vstats: &mut VerifyStats,
     aggregator: &mut Aggregator,
 ) -> Vec<VerifiedShred> {
-    let verified = verify_chunk(&packets, schedule, shred_version, vstats);
+    let verified = verify_chunk(&packets, schedule, shred_version, sig_cache, vstats);
     if let Some(tc) = txn_compare {
         for shred in verified.iter().filter(|shred| shred.is_authentic()) {
             let packet = &packets[shred.packet_index];
@@ -466,12 +508,81 @@ fn notify(tui_active: bool, footer: &mut String, msg: String) {
     }
 }
 
-fn write_txns(tc: &TxnCompare, sink: &mut Sink, stats: &mut WindowStats) -> Result<()> {
+fn write_txns(
+    tc: &TxnCompare,
+    sink: &mut Sink,
+    ch: Option<&mut out::ChSink>,
+    stats: &mut WindowStats,
+) -> Result<()> {
     let txns = tc.harvest();
     if !txns.is_empty() {
         stats.rows_txns += sink.write_txns(tc.labels(), &txns)?;
+        if let Some(c) = ch {
+            c.write_txns(tc.labels(), &txns);
+        }
     }
     Ok(())
+}
+
+fn write_telemetry(
+    telemetry: &Telemetry,
+    registry: &Registry,
+    sink: &mut Sink,
+    ch: Option<&mut out::ChSink>,
+) -> Result<()> {
+    let batch = telemetry.drain();
+    if batch.is_empty() {
+        return Ok(());
+    }
+    sink.write_telemetry(registry, &batch)?;
+    if let Some(c) = ch {
+        c.write_telemetry(&batch);
+    }
+    Ok(())
+}
+
+/// Per-provider delivery over the whole run: the numbers to compare providers on.
+fn summary(rx_stats: &RxStats, run: &WindowStats, providers: &[String]) {
+    let local_drops =
+        rx_stats.channel_full.load(Ordering::Relaxed) + rx_stats.kernel_dropped.load(Ordering::Relaxed);
+    let received = rx_stats.received.load(Ordering::Relaxed);
+    eprintln!("\ndelivery per provider (whole run):");
+    eprintln!(
+        "  {:<22} {:>8} {:>11} {:>10} {:>8} {:>6} {:>18}",
+        "provider", "sets", "decodable", "shreds", "missed", "dup", "invalid sig/data/?"
+    );
+    for (id, name) in providers.iter().enumerate() {
+        let p = run.providers.get(id).copied().unwrap_or_default();
+        let pct = |n: u64, d: u64| if d == 0 { "—".to_string() } else { format!("{:.1}%", 100.0 * n as f64 / d as f64) };
+        eprintln!(
+            "  {:<22} {:>8} {:>11} {:>10} {:>8} {:>6} {:>18}",
+            name,
+            p.sets,
+            pct(p.decodable, p.sets),
+            p.received,
+            p.missed_pct().map_or("—".to_string(), |m| format!("{m:.1}%")),
+            p.duplicated,
+            format!("{}/{}/{}", p.invalid_sig, p.invalid_data, p.invalid_unknown),
+        );
+    }
+    let top = rx_stats.top_unmatched(5);
+    if !top.is_empty() {
+        eprintln!(
+            "  unmatched traffic, top senders (sender -> local port: packets): {}",
+            top.iter()
+                .map(|u| format!("{} -> {}: {}", u.src_ip, u.dst_port, u.packets))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if local_drops > 0 {
+        eprintln!(
+            "  WARNING: this host dropped {local_drops} packets ({:.1}%) before they were \
+             checked; `missed` above includes them, so it overstates provider loss",
+            100.0 * local_drops as f64
+                / (received + rx_stats.kernel_dropped.load(Ordering::Relaxed)).max(1) as f64
+        );
+    }
 }
 
 fn report(
@@ -483,7 +594,7 @@ fn report(
     txn: Option<&TxnCompareSummary>,
 ) {
     eprintln!(
-        "rx {} (unmatched {}, no_ts {}, dropped {}, kernel_drop {}, trunc {}) | parsed {} bad_sig {} (data {}) proof_stripped {} no_leader {} malformed {} ping {} unsupported {} | ed25519 {} (batch_fallback {}) | after_window {} | pending sets {}",
+        "rx {} (unmatched {}, no_ts {}, dropped {}, kernel_drop {}, trunc {}) | parsed {} bad_sig {} (data {}) proof_stripped {} no_leader {} malformed {} ping {} unsupported {} | ed25519 {} (cache hits {}, batch_fallback {}) | after_window {} | pending sets {}",
         rx_stats.received.load(Ordering::Relaxed),
         rx_stats.unmatched.load(Ordering::Relaxed),
         rx_stats.no_timestamp.load(Ordering::Relaxed),
@@ -499,6 +610,7 @@ fn report(
         v.non_shred_ping,
         v.unsupported_variant,
         v.ed25519_verifies,
+        v.sig_cache_hits,
         v.batch_fallbacks,
         agg.shreds_after_window(),
         agg.pending_sets(),
