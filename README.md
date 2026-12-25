@@ -14,7 +14,8 @@ providers is. Start with its [README](shreds-audit/README.md); it is four short 
 - **[`deshred-example/`](deshred-example/)**: subscribe to the Decoded Shreds gRPC
   service with account filters and stream decoded transactions.
 - **[`postpack-example/`](postpack-example/)**: subscribe to the post-pack relay with
-  account, program and exclusion filters and stream packed transactions.
+  account, program, signer, validator and instruction filters and stream packed
+  transactions.
 
 ## Internal
 

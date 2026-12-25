@@ -14,6 +14,9 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 
+const V1_PREFIX: u8 = 0x81;
+const SIGNATURE_BYTES: usize = 64;
+
 #[derive(Parser, Debug)]
 #[command(about = "Stream post-pack transactions from Astralane's post-pack relay")]
 struct Args {
@@ -51,6 +54,54 @@ struct Args {
         help = "Drop delivered transactions that reference this account (repeatable)"
     )]
     excluded_accounts: Vec<[u8; 32]>,
+
+    #[arg(
+        long = "require-account",
+        value_parser = pubkey,
+        help = "Deliver only transactions that reference every one of these accounts (repeatable)"
+    )]
+    required_accounts: Vec<[u8; 32]>,
+
+    #[arg(
+        long = "signer",
+        value_parser = pubkey,
+        help = "Deliver only transactions signed by any of these accounts (repeatable)"
+    )]
+    signers: Vec<[u8; 32]>,
+
+    #[arg(
+        long = "exclude-signer",
+        value_parser = pubkey,
+        help = "Drop transactions signed by this account (repeatable)"
+    )]
+    excluded_signers: Vec<[u8; 32]>,
+
+    #[arg(
+        long = "leader",
+        value_parser = pubkey,
+        help = "Deliver only transactions from this validator identity (repeatable)"
+    )]
+    leaders: Vec<[u8; 32]>,
+
+    #[arg(
+        long = "leader-region",
+        help = "Deliver only transactions from validators in this region, e.g. frankfurt (repeatable)"
+    )]
+    leader_regions: Vec<String>,
+
+    #[arg(long, help = "Also deliver simple vote transactions")]
+    include_votes: bool,
+
+    #[arg(long, help = "Also deliver transactions reported as failed")]
+    include_failed: bool,
+
+    #[arg(
+        long,
+        default_value = "",
+        hide_default_value = true,
+        help = "JSON predicate for transaction-predicate-matcher"
+    )]
+    predicate: String,
 }
 
 fn pubkey(value: &str) -> Result<[u8; 32]> {
@@ -95,6 +146,14 @@ async fn run(args: &Args) -> Result<()> {
         accounts_of_interest: bytes(&args.accounts),
         programs_of_interest: bytes(&args.programs),
         excluded_accounts: bytes(&args.excluded_accounts),
+        accounts_required: bytes(&args.required_accounts),
+        signers: bytes(&args.signers),
+        excluded_signers: bytes(&args.excluded_signers),
+        leaders: bytes(&args.leaders),
+        leader_regions: args.leader_regions.clone(),
+        include_votes: args.include_votes,
+        include_failed: args.include_failed,
+        predicate: args.predicate.clone(),
     };
     let mut stream = client
         .subscribe_preconfs(request)
@@ -111,14 +170,33 @@ async fn run(args: &Args) -> Result<()> {
     bail!("stream ended")
 }
 
+fn first_signature(transaction: &[u8]) -> Option<&[u8]> {
+    let start = match transaction {
+        [V1_PREFIX, signatures, ..] => transaction
+            .len()
+            .checked_sub(usize::from(*signatures) * SIGNATURE_BYTES)?,
+        _ => 1,
+    };
+    transaction.get(start..start + SIGNATURE_BYTES)
+}
+
 fn print_transaction(preconf: &Preconf) {
-    let signature = preconf.data.get(1..65).map_or("-".into(), |signature| {
+    let signature = first_signature(&preconf.data).map_or("-".into(), |signature| {
         bs58::encode(signature).into_string()
     });
+    let index = preconf
+        .execution_index
+        .map_or("unknown".into(), |index| index.to_string());
+    let expected_to_fail = preconf
+        .expected_to_fail
+        .map_or("unknown".into(), |failed| failed.to_string());
     info!(
-        "slot={} sig={} bytes={}",
+        "slot={} index={} sig={} leader={} expected_to_fail={} bytes={}",
         preconf.slot,
+        index,
         signature,
+        bs58::encode(&preconf.leader).into_string(),
+        expected_to_fail,
         preconf.data.len()
     );
 }
@@ -141,5 +219,26 @@ async fn main() -> Result<()> {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_signature_is_read_from_every_transaction_version() {
+        let first = [7; SIGNATURE_BYTES];
+        let second = [8; SIGNATURE_BYTES];
+        let message = [1; 100];
+
+        let v0 = [&[2][..], &first, &second, &message].concat();
+        assert_eq!(first_signature(&v0), Some(&first[..]));
+
+        let v1 = [&[V1_PREFIX, 2][..], &message, &first, &second].concat();
+        assert_eq!(first_signature(&v1), Some(&first[..]));
+
+        assert_eq!(first_signature(&[V1_PREFIX, 2]), None);
+        assert_eq!(first_signature(&[]), None);
     }
 }

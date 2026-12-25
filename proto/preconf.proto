@@ -42,6 +42,14 @@ message SubscribePreconfsRequest {
   repeated bytes programs_of_interest = 2;
   // Withholds a matched transaction that references any of these accounts.
   repeated bytes excluded_accounts = 3;
+  repeated bytes signers = 4;
+  repeated bytes excluded_signers = 5;
+  repeated bytes accounts_required = 6;
+  repeated bytes leaders = 7;
+  repeated string leader_regions = 8;
+  bool include_votes = 10;
+  bool include_failed = 11;
+  string predicate = 9;
 }
 
 message ValidatorSlotStart {
@@ -55,6 +63,9 @@ message Preconf {
   uint64 slot = 1;
   // Raw serialized Solana transaction.
   bytes data = 2;
+  bytes leader = 3;
+  optional uint64 execution_index = 4;
+  optional bool expected_to_fail = 5;
 }
 
 message PreconfStreamMessage {
