@@ -4,6 +4,7 @@ Measures how fast and how complete each of your shred providers is, from your ow
 machine. You run it for 10 minutes, then send us **one zip file**.
 
 You need: a Linux machine that your providers send shreds to, and about 20 minutes.
+It can also measure decoded shreds: see [Decoded shreds](#decoded-shreds-grpc).
 
 ---
 
@@ -53,6 +54,30 @@ Each provider needs its own port. If two providers must share a port, add
 **Firewall:** allow incoming UDP on those ports. Allow outgoing UDP to port 20010 and
 outgoing ping (ICMP) to your providers; they're used to measure network latency.
 
+### Decoded shreds (gRPC)
+
+Skip this if you only use raw shreds. To measure our decoded stream, add this to the end of
+`config.yaml`, with one entry per region you want to test:
+
+```yaml
+grpc_sources:
+  - name: astralane-fra                           # any name, different for each entry
+    url: "http://fr1.shreds.astralane.io:12000"
+    x_token: "YOUR_SHREDS_API_KEY"                # your real API key goes here
+    mode: deshred
+    rotate: false                                 # without this you get only part of the stream
+```
+
+- The other regions are in the [endpoint list](../deshred-example/README.md#endpoints).
+- **You also receive raw shreds on this machine:** keep `providers`. The tool compares both
+  by when each transaction arrived.
+- **You don't receive raw shreds:** delete the `providers` block. The decoded streams are then
+  compared with each other, so add at least two.
+- **You have a decoded stream from another provider:** add it as one more entry with the same
+  `mode` and `rotate`. For a normal Geyser stream use `mode: transactions`; it sends
+  transactions after execution, so expect it to be later.
+- Run it on a server close to the region you test. The network distance is part of the result.
+
 ## 3. Run
 
 ```sh
@@ -62,6 +87,13 @@ outgoing ping (ICMP) to your providers; they're used to measure network latency.
 A dashboard opens. In the first 30 seconds, check that **every provider shows packets**.
 If one stays at zero, it isn't reaching you: stop with Ctrl-C and check that provider's
 port and your firewall.
+
+If you added `grpc_sources`, also pass `--dump-txns`, so the zip has the arrival time of
+every transaction. The zip gets much larger:
+
+```sh
+./target/release/shred-audit --config config.yaml --duration-secs 600 --dump-shreds --dump-txns
+```
 
 The tool stops by itself after 10 minutes and prints a summary.
 
@@ -92,6 +124,4 @@ It does **not** contain your config file, API keys or tokens.
 | You stopped it early with Ctrl-C | That's fine: the zip is still written. Send it. |
 | No dashboard, only text lines | Normal over some SSH sessions. Results are the same. |
 
-If you also use gRPC/Geyser or deshred feeds and want them compared, tell us; we'll send
-you the extra config lines. Everything else is in [REFERENCE.md](REFERENCE.md), but you
-shouldn't need it.
+Everything else is in [REFERENCE.md](REFERENCE.md), but you shouldn't need it.

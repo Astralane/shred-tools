@@ -23,7 +23,9 @@ Plaintext gRPC on port `12000`:
 | -------------------- | ----------------------------------- |
 | Fra (Terraswitch)    | `http://fr1.shreds.astralane.io:12000` |
 | Fra (Cherry Servers) | `http://fr2.shreds.astralane.io:12000` |
+| Amsterdam (Terraswitch) | `http://am1.shreds.astralane.io:12000` |
 | NY (Terraswitch)     | `http://ny1.shreds.astralane.io:12000` |
+| Tokyo (Terraswitch)  | `http://jp1.shreds.astralane.io:12000` |
 
 Access is included for active tier-2 shreds users.
 
