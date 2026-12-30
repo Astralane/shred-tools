@@ -58,8 +58,8 @@
           "type": "grafana-postgresql-datasource",
           "uid": "shredaudit-pg"
         },
-        "query": "SELECT DISTINCT host FROM provider_stats ORDER BY 1",
-        "definition": "SELECT DISTINCT host FROM provider_stats ORDER BY 1",
+        "query": "SELECT DISTINCT host FROM audit_runs ORDER BY 1",
+        "definition": "SELECT DISTINCT host FROM audit_runs ORDER BY 1",
         "refresh": 1,
         "sort": 1,
         "multi": false,

@@ -81,18 +81,84 @@ one filter each: `--account` or `--program`, and `--leader` or `--leader-region`
 It can test instruction data, accounts at a position, fees and more, combined with `and`,
 `or` and `not`. It sees top-level instructions only, and `decoded_name` is not available.
 
-Pump.fun sells of 1M to 10M tokens:
+### Examples
+
+These commands read the endpoint and API key from the environment:
+
+```sh
+export POSTPACK_URL=<POSTPACK_URL>
+export POSTPACK_X_TOKEN=<YOUR_API_KEY>
+```
+
+**Pump.fun sells of 1M to 10M tokens.** The three codes are `sell`, `sell_v2` and
+`sell_v3`, and all three are in use. The amount follows the code, in units of a
+millionth of a token. Programs add new versions of their instructions, so check which
+codes are in use before you rely on a rule.
 
 ```sh
 cargo run --release -- \
-  --url <POSTPACK_URL> \
-  --x-token <YOUR_API_KEY> \
   --predicate '{"any_instruction":{"and":[
     {"program_id_is":"6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"},
-    {"discriminator":{"offset":0,"bytes":"33e685a4017f83ad"}},
+    {"or":[
+      {"discriminator":{"offset":0,"bytes":"33e685a4017f83ad"}},
+      {"discriminator":{"offset":0,"bytes":"5df6823ce7e940b2"}},
+      {"discriminator":{"offset":0,"bytes":"1c92de7726c469d5"}}
+    ]},
     {"data_slice":{"offset":8,"kind":"u64_le","op":"ge","value":1000000000000}},
     {"data_slice":{"offset":8,"kind":"u64_le","op":"le","value":10000000000000}}
   ]}}'
+```
+
+**New Pump.fun tokens**, `create` and `create_v2`:
+
+```sh
+cargo run --release -- \
+  --predicate '{"any_instruction":{"and":[
+    {"program_id_is":"6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"},
+    {"or":[
+      {"discriminator":{"offset":0,"bytes":"181ec828051c0777"}},
+      {"discriminator":{"offset":0,"bytes":"d6904cec5f8b31b4"}}
+    ]}
+  ]}}'
+```
+
+**A program and a high priority fee.** A predicate combines with the other filters. This
+is Pump.fun transactions that pay at least 0.001 SOL in priority fees:
+
+```sh
+cargo run --release -- \
+  --program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P \
+  --predicate '{"priority_fee_lamports":{"op":"ge","n":1000000}}'
+```
+
+**One token, including routed trades.** When a trade goes through a router, the Pump.fun
+instruction runs inside the router's program and a predicate cannot see it. Match on the
+accounts instead. This delivers buys as well as sells, of any size:
+
+```sh
+cargo run --release -- \
+  --require-account 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P \
+  --require-account <TOKEN_MINT>
+```
+
+**Validators in chosen regions:**
+
+```sh
+cargo run --release -- \
+  --program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P \
+  --leader-region frankfurt \
+  --leader-region amsterdam
+```
+
+**Order and outcome of the trades on one pool.** `--account` delivers every transaction
+that writes to the bonding curve, and `--include-failed` adds the ones reported as failed,
+which are charged like any other. Within a slot, a lower `index` runs first. Sort by it,
+because transactions can arrive out of order:
+
+```sh
+cargo run --release -- \
+  --account <BONDING_CURVE> \
+  --include-failed
 ```
 
 ### Limits

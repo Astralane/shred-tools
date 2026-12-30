@@ -4,10 +4,6 @@ rpc:
 
 bind_ip: "0.0.0.0"
 
-# Your id with the operator you're investigating with (e.g. your shreds-hub API key id,
-# never the key itself). Stored on every exported row and in the manifest.
-client_id: null
-
 # One socket per distinct provider `port`. `ips` narrows a provider to those senders on its
 # port, so several providers can share one port.
 providers:
@@ -51,7 +47,7 @@ echo_probes: 10
 echo_port: 20010
 clock_secs: 10
 # Rebuild transactions from the shreds even with no grpc_sources (records data_sets).
-local_deshred: false
+local_deshred: true
 
 grpc_sources:
   - name: regular-geyser

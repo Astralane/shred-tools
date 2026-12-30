@@ -313,7 +313,7 @@ audit instead.
 
 #### Do the filters work? — filter rotation
 
-Every gRPC source rotates through **filter bundles** by default: one bundle per
+A gRPC source with `rotate: true` rotates through **filter bundles**: one bundle per
 window of 30–60 s (random), each on a fresh subscription, cycling through every
 bundle in shuffled order. A bundle is several named filters in one request —
 exactly what a client sends — so the server also has to tag each update with
@@ -356,18 +356,34 @@ Shyft leaves vote transactions out of `getBlock`. With `provider: shyft` both th
 onchain and the filter audit exclude votes on the source side too, so they compare
 non-vote transactions only; the startup log and the manifest notes say so.
 
-Set `rotate: false` on a source to keep one unfiltered subscription for the whole
-run (a stable latency baseline next to the rotating ones), or
-`filter_rotation.enabled: false` to turn rotation off everywhere.
+Without `rotate: true` a source keeps one unfiltered subscription for the whole run (a stable
+latency baseline next to the rotating ones). `filter_rotation.enabled: false` turns rotation
+off everywhere.
 
 #### Running it forever: Postgres + Grafana
 
 ```sh
-docker compose up -d                                  # postgres + grafana on 127.0.0.1
+docker compose up -d                                  # postgres + grafana + the collector
+```
+
+To run the collector natively instead, start only the stack:
+
+```sh
+docker compose up -d grafana                          # also starts postgres
 cargo run --release -- --config config.yaml --export postgres --no-tui
 ```
 
-The stack's Postgres listens on `127.0.0.1:5432` (user `postgres`, password
+For one zip with every transaction and shred, run the collector for 10 minutes in zip mode. The
+file lands in `out/`:
+
+```sh
+docker compose stop audit
+docker compose run --rm -v "$PWD/out:/out" audit \
+  --config /etc/shred-audit/config.yaml --duration-secs 600 --dump-shreds --dump-txns
+```
+
+The stack's Postgres listens on `127.0.0.1:5432` (`$POSTGRES_PORT` changes the port, and
+`$GRAFANA_PORT` does the same for Grafana; user `postgres`, password
 `postgres`, database `shred_audit`). `$DATABASE_URL` overrides
 `export.postgres.url`, so one `config.yaml` works both ways: run natively it
 writes wherever the config points, and in the `audit` container compose sets
@@ -378,7 +394,8 @@ hour by the writer; set it to `0` to keep everything. Each day of nonstop captur
 with four providers is roughly 65 MB, so the default caps the database at about
 2 GB (about twice that with `grpc_sources` filter audits).
 
-Grafana (http://127.0.0.1:3000) is provisioned with one dashboard, `shred-audit`,
+Grafana (http://127.0.0.1:3000) opens on `Feed comparison`: every source raced by transaction.
+It stays empty with `local_deshred: false` and no `grpc_sources`. The detailed dashboard is `shred-audit`,
 in the `shred-audit` folder: providers and the race on top, and three collapsed
 **Filter audit** rows at the bottom (correctness per filter, violations, windows,
 getBlock health, latency per window and bundle). The alert rules are in
@@ -398,9 +415,9 @@ getBlock health, latency per window and bundle). The alert rules are in
 
 #### Raw per-shred data: ClickHouse
 
-The stack also runs ClickHouse (`127.0.0.1:28123`, user `audit`, password `audit`,
-database `shred_audit`). With `export.clickhouse.enabled: true` the collector writes,
-next to the Postgres aggregates:
+ClickHouse is optional: `docker compose --profile raw up -d` (or `make up`) starts it on
+`127.0.0.1:28123` (user `audit`, password `audit`, database `shred_audit`). With
+`export.clickhouse.enabled: true` the collector writes, next to the Postgres aggregates:
 
 | table | one row per | default retention |
 |---|---|---|
@@ -456,8 +473,7 @@ per-window or per-slot deltas, so `SUM` them over a range.
 
 To have your numbers matched against the hub's own records:
 
-1. Set `client_id` to the id your operator gave you (your API key **id**, never the key).
-2. Nothing to configure for echo: every `ping_secs` the tool sends up to `echo_probes` small UDP
+1. Nothing to configure for echo: every `ping_secs` the tool sends up to `echo_probes` small UDP
    probes to port `echo_port` (20010, shreds-hub's echo responder) on each provider sender IP.
    The hub replies with its own receive and send timestamps, so each probe gives the network RTT
    with the hub's turnaround taken out, plus the **clock offset between the hub and this host**.
@@ -466,12 +482,11 @@ To have your numbers matched against the hub's own records:
    three probes in a row unanswered is pinged over ICMP for that round instead, and the
    manifest says so: `provider_pings[].method` is `echo`, `icmp` or `none` per IP, and a note
    lists every shred provider left without a clock offset. Open UDP 20010 outbound.
-3. Keep the clock disciplined (chrony, or ptp4l + phc2sys). The tool samples the kernel's
+2. Keep the clock disciplined (chrony, or ptp4l + phc2sys). The tool samples the kernel's
    discipline state every `clock_secs` and warns in the manifest notes if the clock is
    unsynced or its estimated error is above 1 ms.
-4. Run with `--dump-shreds` (zip) or ClickHouse export. Add the hub's deshred endpoint as a
-   `grpc_sources` entry with `mode: deshred`, or set `local_deshred: true`, so data sets
-   and transactions are recorded too.
+3. Run with `--dump-shreds` (zip) or ClickHouse export. Add the hub's deshred endpoint as a
+   `grpc_sources` entry with `mode: deshred` to record its transactions too.
 
 Shreds are matched on `(slot, fec_set_index, is_code, shred_index)`. Data sets are matched on
 `(slot, start_index)`, which is the `completed_data_set_starting_shred_index` of the hub's
@@ -510,7 +525,7 @@ Each `part-NNN/` contains:
   you passed `--dump-txns`. See below.
 - **`data_sets.parquet`** — one row per (provider, data set) the local deshred rebuilt:
   `complete_rx_ns` (arrival of the shred that completed it), `decoded_ns`, `decode_cpu_ns`,
-  `recovered`. Present when the local deshred runs (`grpc_sources` or `local_deshred: true`).
+  `recovered`. Absent with `local_deshred: false` and no `grpc_sources`.
 - **`probes.jsonl`** — one JSON object per line, told apart by `kind`: `echo` (UDP echo probe
   with hub timestamps, `rtt_ns`, `offset_ns`; a lost probe has them null), `ping` (ICMP round,
   with loss, only for an IP whose echo went unanswered; `reason` says why), `clock` (kernel

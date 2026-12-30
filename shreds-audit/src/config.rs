@@ -76,7 +76,7 @@ pub struct Config {
 
     /// Rebuild transactions from the shred feeds even with no `grpc_sources`, so data-set
     /// decode timings are recorded.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub local_deshred: bool,
 
     /// UDP echo probes sent to each provider sender IP per round.
@@ -195,7 +195,7 @@ pub struct GrpcSourceCfg {
     /// Transactions mode only; omitted means processed.
     #[serde(default)]
     pub commitment: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub rotate: bool,
 }
 
@@ -255,6 +255,8 @@ pub struct ProviderCfg {
     #[serde(default)]
     pub echo: Option<SocketAddrV4>,
 }
+
+const DEFAULT_RPC_URL: &str = "https://api.mainnet-beta.solana.com";
 
 fn default_bind_ip() -> Ipv4Addr {
     Ipv4Addr::UNSPECIFIED
@@ -352,7 +354,7 @@ impl Config {
     pub fn rpc_endpoint(&self) -> Result<RpcEndpoint> {
         match endpoint(&self.rpc, &self.rpc_url, "rpc")? {
             Some(e) => Ok(e),
-            None => bail!("config: no RPC endpoint — set `rpc` or `rpc_url`"),
+            None => RpcCfg::generic(DEFAULT_RPC_URL).resolve(),
         }
     }
 
@@ -752,7 +754,14 @@ grpc_sources:
         ))
         .unwrap_err();
         assert!(err.to_string().contains("not both"));
-        assert!(parse_full(DESHRED_SOURCE).is_err(), "no endpoint at all");
+    }
+
+    #[test]
+    fn a_feed_list_alone_is_a_complete_config() {
+        let cfg = parse_full(DESHRED_SOURCE).unwrap();
+        assert_eq!(cfg.rpc_endpoint().unwrap().label(), format!("generic {DEFAULT_RPC_URL}"));
+        assert!(cfg.local_deshred);
+        assert!(!cfg.rotating(&cfg.grpc_sources[0]));
     }
 
     #[test]
@@ -762,21 +771,21 @@ grpc_sources:
     }
 
     #[test]
-    fn rotation_is_on_by_default_and_per_source_opt_out_works() {
+    fn rotation_is_opted_into_per_source() {
         let cfg = parse_full(&format!(
-            "rpc_url: http://a:8899\n{DESHRED_SOURCE}  - name: baseline\n    url: http://b:1\n    rotate: false\n"
+            "rpc_url: http://a:8899\n{DESHRED_SOURCE}  - name: filters\n    url: http://b:1\n    mode: deshred\n    rotate: true\n"
         ))
         .unwrap();
         assert!(cfg.filter_rotation.enabled);
         assert_eq!(cfg.filter_rotation.sample_every_slots, 10);
-        assert!(cfg.rotating(&cfg.grpc_sources[0]));
-        assert!(!cfg.rotating(&cfg.grpc_sources[1]));
+        assert!(!cfg.rotating(&cfg.grpc_sources[0]));
+        assert!(cfg.rotating(&cfg.grpc_sources[1]));
     }
 
     #[test]
     fn rotation_windows_must_be_long_enough_to_audit() {
         let err = parse_full(&format!(
-            "rpc_url: http://a:8899\nfilter_rotation:\n  min_secs: 5\n  max_secs: 6\n{DESHRED_SOURCE}"
+            "rpc_url: http://a:8899\nfilter_rotation:\n  min_secs: 5\n  max_secs: 6\n{DESHRED_SOURCE}    rotate: true\n"
         ))
         .unwrap_err();
         assert!(err.to_string().contains("min_secs"));
@@ -786,13 +795,13 @@ grpc_sources:
     fn custom_bundles_are_validated_against_the_source_modes() {
         let err = parse_full(&format!(
             "rpc_url: http://a:8899\nfilter_rotation:\n  bundles:\n    - name: f\n      filters:\n        \
-             failed_only: {{failed: true}}\n{DESHRED_SOURCE}"
+             failed_only: {{failed: true}}\n{DESHRED_SOURCE}    rotate: true\n"
         ))
         .unwrap_err();
         assert!(err.to_string().contains("deshred"));
         let ok = parse_full(&format!(
             "rpc_url: http://a:8899\nfilter_rotation:\n  bundles:\n    - name: mine\n      filters:\n        \
-             jup: {{vote: false, account_include: [JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4]}}\n{DESHRED_SOURCE}"
+             jup: {{vote: false, account_include: [JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4]}}\n{DESHRED_SOURCE}    rotate: true\n"
         ))
         .unwrap();
         assert_eq!(ok.filter_rotation.effective_bundles()[0].name, "mine");

@@ -1,0 +1,353 @@
+{
+  "uid": "compare",
+  "title": "Feed comparison",
+  "tags": [
+    "shred-audit"
+  ],
+  "timezone": "browser",
+  "editable": true,
+  "graphTooltip": 1,
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "host",
+        "label": "capture host",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "shredaudit-pg"
+        },
+        "query": "SELECT DISTINCT host FROM audit_runs ORDER BY 1",
+        "definition": "SELECT DISTINCT host FROM audit_runs ORDER BY 1",
+        "refresh": 1,
+        "sort": 1,
+        "multi": false,
+        "includeAll": false,
+        "hide": 2,
+        "current": {},
+        "options": []
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "table",
+      "title": "Who is faster",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "shredaudit-pg"
+      },
+      "description": "One row per feed since the tool started. A transaction counts for speed only when at least two feeds delivered it. Delay is how long after the first feed it arrived; 0 means this feed was first. Missed is checked against sampled confirmed blocks.",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 6
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "Arrived first|Missed"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "Delay.*"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Transactions"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "locale"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "md",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "countRows": false,
+          "fields": ""
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "shredaudit-pg"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT * FROM (\n  SELECT DISTINCT ON (source)\n         source                                             AS \"Feed\",\n         winrate * 100                                      AS \"Arrived first\",\n         behind_p50_us / 1000                               AS \"Delay p50\",\n         behind_p90_us / 1000                               AS \"Delay p90\",\n         behind_p99_us / 1000                               AS \"Delay p99\",\n         onchain_missed * 100.0 / NULLIF(onchain_txns, 0)   AS \"Missed\",\n         seen                                               AS \"Transactions\"\n  FROM txn_source_stats\n  WHERE $__timeFilter(ts) AND host = '$host'\n  ORDER BY source, ts DESC\n) s\nORDER BY 2 DESC NULLS LAST"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Arrived first",
+      "description": "Share of transactions this feed delivered before every other feed. Higher is better.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "shredaudit-pg"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 6,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": 120000
+          },
+          "max": 100
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "shredaudit-pg"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT ts AS time, source AS metric, d_wins * 100.0 / NULLIF(d_contested, 0) AS value\nFROM (\n  SELECT ts, source,\n         seen - LAG(seen) OVER w                                             AS d_seen,\n         EXTRACT(epoch FROM ts - LAG(ts) OVER w)                             AS d_secs,\n         contested - LAG(contested) OVER w                                   AS d_contested,\n         winrate * contested - LAG(winrate * contested) OVER w               AS d_wins,\n         behind_mean_us * contested - LAG(behind_mean_us * contested) OVER w AS d_behind_us,\n         onchain_txns - LAG(onchain_txns) OVER w                             AS d_onchain,\n         onchain_missed - LAG(onchain_missed) OVER w                         AS d_missed\n  FROM txn_source_stats\n  WHERE $__timeFilter(ts) AND host = '$host'\n  WINDOW w AS (PARTITION BY source ORDER BY ts)\n) s\nWHERE d_seen >= 0\nORDER BY 1"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Average delay behind the first feed",
+      "description": "0 means this feed was always first. Lower is better.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "shredaudit-pg"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 6,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": 120000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "shredaudit-pg"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT ts AS time, source AS metric, d_behind_us / 1000.0 / NULLIF(d_contested, 0) AS value\nFROM (\n  SELECT ts, source,\n         seen - LAG(seen) OVER w                                             AS d_seen,\n         EXTRACT(epoch FROM ts - LAG(ts) OVER w)                             AS d_secs,\n         contested - LAG(contested) OVER w                                   AS d_contested,\n         winrate * contested - LAG(winrate * contested) OVER w               AS d_wins,\n         behind_mean_us * contested - LAG(behind_mean_us * contested) OVER w AS d_behind_us,\n         onchain_txns - LAG(onchain_txns) OVER w                             AS d_onchain,\n         onchain_missed - LAG(onchain_missed) OVER w                         AS d_missed\n  FROM txn_source_stats\n  WHERE $__timeFilter(ts) AND host = '$host'\n  WINDOW w AS (PARTITION BY source ORDER BY ts)\n) s\nWHERE d_seen >= 0\nORDER BY 1"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Missed transactions",
+      "description": "Transactions in sampled confirmed blocks that this feed did not deliver. Lower is better.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "shredaudit-pg"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 15,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": 120000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "shredaudit-pg"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT ts AS time, source AS metric, d_missed * 100.0 / NULLIF(d_onchain, 0) AS value\nFROM (\n  SELECT ts, source,\n         seen - LAG(seen) OVER w                                             AS d_seen,\n         EXTRACT(epoch FROM ts - LAG(ts) OVER w)                             AS d_secs,\n         contested - LAG(contested) OVER w                                   AS d_contested,\n         winrate * contested - LAG(winrate * contested) OVER w               AS d_wins,\n         behind_mean_us * contested - LAG(behind_mean_us * contested) OVER w AS d_behind_us,\n         onchain_txns - LAG(onchain_txns) OVER w                             AS d_onchain,\n         onchain_missed - LAG(onchain_missed) OVER w                         AS d_missed\n  FROM txn_source_stats\n  WHERE $__timeFilter(ts) AND host = '$host'\n  WINDOW w AS (PARTITION BY source ORDER BY ts)\n) s\nWHERE d_seen >= 0\nORDER BY 1"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Transactions per second",
+      "description": "A line that drops to 0 means the feed stopped or disconnected.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "shredaudit-pg"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 15,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": 120000
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "shredaudit-pg"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT ts AS time, source AS metric, d_seen / NULLIF(d_secs, 0) AS value\nFROM (\n  SELECT ts, source,\n         seen - LAG(seen) OVER w                                             AS d_seen,\n         EXTRACT(epoch FROM ts - LAG(ts) OVER w)                             AS d_secs,\n         contested - LAG(contested) OVER w                                   AS d_contested,\n         winrate * contested - LAG(winrate * contested) OVER w               AS d_wins,\n         behind_mean_us * contested - LAG(behind_mean_us * contested) OVER w AS d_behind_us,\n         onchain_txns - LAG(onchain_txns) OVER w                             AS d_onchain,\n         onchain_missed - LAG(onchain_missed) OVER w                         AS d_missed\n  FROM txn_source_stats\n  WHERE $__timeFilter(ts) AND host = '$host'\n  WINDOW w AS (PARTITION BY source ORDER BY ts)\n) s\nWHERE d_seen >= 0\nORDER BY 1"
+        }
+      ]
+    }
+  ]
+}

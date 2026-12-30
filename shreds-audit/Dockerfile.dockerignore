@@ -1,0 +1,9 @@
+*
+!deshred
+!proto
+!shreds-audit/Cargo.toml
+!shreds-audit/Cargo.lock
+!shreds-audit/build.rs
+!shreds-audit/src
+**/target
+**/.DS_Store

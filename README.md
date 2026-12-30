@@ -4,9 +4,9 @@ Tools and examples for Astralane shred, deshred and post-pack services.
 
 ## Measuring your shred providers
 
-**[`shreds-audit/`](shreds-audit/)**: run it on your machine for 10 minutes and send
-us the one zip file it produces. It shows how fast and how complete each of your shred
-providers is. Start with its [README](shreds-audit/README.md); it is four short steps.
+**[`shreds-audit/`](shreds-audit/)**: run it on your server with Docker and watch in Grafana
+how fast and how complete each of your shred feeds is. Start with its
+[README](shreds-audit/README.md); it is four short steps.
 
 ## Client examples
 

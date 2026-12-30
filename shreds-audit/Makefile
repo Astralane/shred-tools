@@ -4,7 +4,7 @@ SHELL := /bin/bash
 
 CARGO ?= cargo
 COMPOSE ?= docker compose
-PROFILES ?= --profile audit
+PROFILES ?= --profile raw
 SERVICE ?=
 
 .PHONY: help build release test docker up down restart reset status logs db-drop db-shell clean
@@ -40,7 +40,7 @@ release: ## Release build of collector (cargo build --release)
 test: ## Run Rust test suite
 	$(CARGO) test
 
-docker: release ## Build release binary and package into Docker image
+docker: ## Build the Docker image
 	$(COMPOSE) $(PROFILES) build audit
 
 clean: ## Cargo clean

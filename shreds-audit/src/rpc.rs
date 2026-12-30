@@ -124,7 +124,10 @@ impl RpcEndpoint {
     }
 
     pub fn label(&self) -> String {
-        format!("{} {}", self.provider.label(), self.base)
+        let (scheme, rest) = self.base.split_once("://").unwrap_or(("http", &self.base));
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        format!("{} {scheme}://{host}", self.provider.label())
     }
 
     fn url(&self) -> String {
@@ -226,6 +229,14 @@ mod tests {
             .unwrap();
         assert!(!e.label().contains("SECRET"));
         assert_eq!(e.label(), "shyft https://rpc.shyft.to");
+        for url in [
+            "https://node.example?api-key=SECRET",
+            "https://node.example/SECRET",
+            "https://user:SECRET@node.example",
+        ] {
+            let e = cfg(RpcProvider::Generic, url, None).resolve().unwrap();
+            assert_eq!(e.label(), "generic https://node.example");
+        }
     }
 
     #[test]

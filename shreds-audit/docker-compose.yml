@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: shred_audit
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -17,6 +17,7 @@ services:
       retries: 10
 
   clickhouse:
+    profiles: ["raw"]
     image: clickhouse/clickhouse-server:26.4
     restart: unless-stopped
     environment:
@@ -46,25 +47,23 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      clickhouse:
-        condition: service_healthy
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
     environment:
       GF_INSTALL_PLUGINS: grafana-clickhouse-datasource 4.24.0
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
       GF_USERS_DEFAULT_THEME: dark
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/compare.json
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana:/var/lib/grafana
 
   audit:
-    profiles: ["audit"]
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: shreds-audit/Dockerfile
     restart: unless-stopped
     # Shutdown writes the windows still in progress; that can take up to a
     # minute while the last getBlock checks finish. Docker's default 10s would
@@ -73,11 +72,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      clickhouse:
-        condition: service_healthy
     network_mode: host
     environment:
-      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/shred_audit
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:${POSTGRES_PORT:-5432}/shred_audit
       CLICKHOUSE_URL: http://127.0.0.1:28123
       CLICKHOUSE_PASSWORD: audit
     volumes:
