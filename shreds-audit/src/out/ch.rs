@@ -520,6 +520,7 @@ mod tests {
             "rpc_url: http://x\nproviders:\n  - name: alpha\n    port: 1\n",
         )
         .unwrap();
+        c.validate().unwrap();
         c.client_id = Some("key-1".into());
         let registry = Registry::build(&c);
         let mut sink = ChSink::open(&cfg, &registry, c.client_id.as_deref()).unwrap();

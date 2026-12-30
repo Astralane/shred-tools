@@ -54,13 +54,16 @@ services:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
       GF_USERS_DEFAULT_THEME: dark
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/compare.json
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana:/var/lib/grafana
 
-  audit:
+  audit: &audit
     build:
       context: ..
       dockerfile: shreds-audit/Dockerfile
@@ -79,6 +82,16 @@ services:
       CLICKHOUSE_PASSWORD: audit
     volumes:
       - ./config.yaml:/etc/shred-audit/config.yaml:ro
+
+  zip:
+    <<: *audit
+    profiles: ["zip"]
+    restart: "no"
+    depends_on: []
+    command: ["--config", "/etc/shred-audit/config.yaml", "--export", "zip", "--duration-secs", "600", "--dump-shreds", "--dump-txns", "--no-tui"]
+    volumes:
+      - ./config.yaml:/etc/shred-audit/config.yaml:ro
+      - ./out:/out
 
 volumes:
   pgdata:

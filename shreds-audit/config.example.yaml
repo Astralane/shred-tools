@@ -4,19 +4,39 @@ rpc:
 
 bind_ip: "0.0.0.0"
 
-# One socket per distinct provider `port`. `ips` narrows a provider to those senders on its
-# port, so several providers can share one port.
+# Every feed to compare. `type` is one of:
+#   shred    raw shreds over UDP: `port`, optional `ips` to tell senders on one port apart
+#   deshred  decoded shreds over gRPC (SubscribeDeshred): `url`, optional `x_token`
+#   geyser   Yellowstone gRPC: `url`, optional `x_token` and `commitment`
+# `rotate: true` on a gRPC feed cycles through filters to check that they work.
 providers:
   - name: alpha
+    type: shred
     port: 20001
     # Echo goes to <sender ip>:echo_port by default; set this only if the responder is elsewhere.
     # echo: "203.0.113.9:20010"
   - name: beta
+    type: shred
     port: 20002
     ips: ["203.0.113.8"]
   - name: gamma
+    type: shred
     port: 20002
     ips: ["203.0.113.7"]
+  - name: early-deshred
+    type: deshred
+    url: "https://deshred.example.com:443"
+    x_token: "optional-auth-token"
+    rotate: true
+  - name: deshred-baseline
+    type: deshred
+    url: "https://deshred.example.com:443"
+  - name: regular-geyser
+    type: geyser
+    url: "https://grpc.example.com:443"
+    x_token: "optional-auth-token"
+    commitment: processed
+    rotate: true
 
 output_dir: "./out"
 rotate_secs: 600   # seal a part every N seconds; the run still ends as one zip
@@ -46,25 +66,8 @@ echo_probes: 10
 # shreds-hub echo port probed on each sender IP; unanswered -> ICMP ping. 0 = ICMP only.
 echo_port: 20010
 clock_secs: 10
-# Rebuild transactions from the shreds even with no grpc_sources (records data_sets).
+# Rebuild transactions from the raw shreds even with no gRPC feed (records data_sets).
 local_deshred: true
-
-grpc_sources:
-  - name: regular-geyser
-    url: "https://grpc.example.com:443"
-    x_token: "optional-auth-token"
-    mode: transactions
-    commitment: processed
-    rotate: true
-  - name: early-deshred
-    url: "https://deshred.example.com:443"
-    x_token: "optional-auth-token"
-    mode: deshred
-    rotate: true
-  - name: deshred-baseline
-    url: "https://deshred.example.com:443"
-    mode: deshred
-    rotate: false
 
 filter_rotation:
   enabled: true

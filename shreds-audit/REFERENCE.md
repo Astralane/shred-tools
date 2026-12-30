@@ -53,19 +53,20 @@ Open `config.yaml` in any editor. Two things need to match your setup:
 
 - `providers` — one entry per provider: a name you choose, and the port that
   provider sends to. The tool listens on every provider port; there is no separate
-  port list.
+  port list. The gRPC entries (`type: deshred` and `type: geyser`) point at placeholder
+  URLs, so delete them unless you have those feeds.
 
-Everything else in the example is optional and set to its default, except
-`grpc_sources`: its entries point at placeholder URLs, so delete them unless you
-have those feeds. For two providers on ports 20001 and 20002 this is the whole
+Everything else in the example is optional and set to its default. For two providers on ports 20001 and 20002 this is the whole
 file:
 
 ```yaml
 rpc_url: "https://api.mainnet-beta.solana.com"
 providers:
   - name: alpha
+    type: shred
     port: 20001
   - name: beta
+    type: shred
     port: 20002
 ```
 
@@ -104,10 +105,11 @@ The run leaves one archive in `out/`:
 ls out/*.zip
 ```
 
-Send that `shred-audit-<timestamp>-<hostname>.zip` to the Astralane team — it is
+Send that `shred-audit-<timestamp>.zip` to the Astralane team — it is
 the whole result, however long the run was. Inside are the timing tables and, per
-10-minute part, a `manifest.json` describing it: hostname, provider names and IPs, and the `rpc_url` you configured. No
-auth tokens, and your `config.yaml` is not included.
+10-minute part, a `manifest.json` describing it: provider names and IPs, counts and timings. `shreds.parquet` also has the IP your
+server received each shred on. Your server's name, RPC address, tokens and `config.yaml` are not
+included.
 
 </details>
 
@@ -184,11 +186,14 @@ rpc_url: "https://api.mainnet-beta.solana.com"   # only used to look up who the 
 
 providers:
   - name: alpha
+    type: shred
     port: 20001                # anything arriving on this port
   - name: beta
+    type: shred
     port: 20002
     ips: ["203.0.113.7"]       # only this sender on this port
   - name: gamma
+    type: shred
     port: 20002
     ips: ["203.0.113.8"]       # another sender sharing the same port
 
@@ -202,7 +207,7 @@ mixes them all and wins whenever any of them is first; the tool warns about it i
 the log and the manifest notes, naming the IPs. Add `ips:` to keep only the
 provider's own sender, and list the other senders as providers of their own.
 
-Each provider must set `port`, `ips`, or both — the tool refuses to start on a
+Each shred provider must set `port` — the tool refuses to start on a
 config that could silently drop traffic, so you find mistakes immediately rather
 than in the numbers.
 
@@ -211,26 +216,25 @@ than in the numbers.
 
 ### Optional: also compare against a gRPC feed
 
-If you add a `grpc_sources` block to your config, the tool additionally compares
-your shred stream against one or more Geyser/Yellowstone gRPC feeds by
-transaction arrival time, and reports which source delivered each transaction
-first. If you don't add that block, nothing changes — this is entirely opt-in.
-See the `grpc_sources` section in `config.example.yaml`.
-
-Each source can use either the standard post-execution transaction subscription
-or the separate pre-execution `SubscribeDeshred` API:
+Providers with `type: deshred` or `type: geyser` are gRPC feeds. The tool races them and your
+shred streams by transaction arrival time, and reports which one delivered each transaction
+first. `deshred` uses the pre-execution `SubscribeDeshred` API, `geyser` the standard
+post-execution transaction subscription:
 
 ```yaml
-grpc_sources:
-  - name: regular-geyser
-    url: "https://grpc.example.com:443"
-    mode: transactions       # default when omitted
-    commitment: processed   # processed | confirmed | finalized
-
+providers:
   - name: early-deshred
+    type: deshred
     url: "https://deshred.example.com:443"
-    mode: deshred
+
+  - name: regular-geyser
+    type: geyser
+    url: "https://grpc.example.com:443"
+    commitment: processed   # processed | confirmed | finalized
 ```
+
+Without a `type`, a provider is `shred`. Older configs with a separate `grpc_sources` block
+(`mode: transactions` or `mode: deshred`) still work.
 
 `SubscribeDeshred` reports transactions reconstructed from shreds before
 execution, so it has no commitment or transaction-status metadata. Do not set
@@ -378,8 +382,8 @@ file lands in `out/`:
 
 ```sh
 docker compose stop audit
-docker compose run --rm -v "$PWD/out:/out" audit \
-  --config /etc/shred-audit/config.yaml --duration-secs 600 --dump-shreds --dump-txns
+docker compose run --rm zip
+docker compose start audit
 ```
 
 The stack's Postgres listens on `127.0.0.1:5432` (`$POSTGRES_PORT` changes the port, and
@@ -392,10 +396,10 @@ writes wherever the config points, and in the `audit` container compose sets
 Rows older than `export.postgres.retention_days` (default 30) are deleted once an
 hour by the writer; set it to `0` to keep everything. Each day of nonstop capture
 with four providers is roughly 65 MB, so the default caps the database at about
-2 GB (about twice that with `grpc_sources` filter audits).
+2 GB (about twice that with gRPC filter audits).
 
 Grafana (http://127.0.0.1:3000) opens on `Feed comparison`: every source raced by transaction.
-It stays empty with `local_deshred: false` and no `grpc_sources`. The detailed dashboard is `shred-audit`,
+It stays empty with `local_deshred: false` and no gRPC feed. The detailed dashboard is `shred-audit`,
 in the `shred-audit` folder: providers and the race on top, and three collapsed
 **Filter audit** rows at the bottom (correctness per filter, violations, windows,
 getBlock health, latency per window and bundle). The alert rules are in
@@ -486,7 +490,7 @@ To have your numbers matched against the hub's own records:
    discipline state every `clock_secs` and warns in the manifest notes if the clock is
    unsynced or its estimated error is above 1 ms.
 3. Run with `--dump-shreds` (zip) or ClickHouse export. Add the hub's deshred endpoint as a
-   `grpc_sources` entry with `mode: deshred` to record its transactions too.
+   `type: deshred` provider to record its transactions too.
 
 Shreds are matched on `(slot, fec_set_index, is_code, shred_index)`. Data sets are matched on
 `(slot, start_index)`, which is the `completed_data_set_starting_shred_index` of the hub's
@@ -494,7 +498,7 @@ deshred messages; transactions are matched on the signature.
 
 ## The report
 
-Each run writes **one** file, `shred-audit-<timestamp>-<hostname>.zip`. While it runs, every
+Each run writes **one** file, `shred-audit-<timestamp>.zip`. While it runs, every
 `rotate_secs` window is sealed as a part under `out/.parts-<id>/`, which bounds memory and keeps
 finished windows safe on disk. At exit the parts are copied into the one file as `part-000/`,
 `part-001/`, … with a `run.json` at the top listing them. If the run is killed before that,
@@ -510,10 +514,10 @@ Each `part-NNN/` contains:
   malformed, wrong version, unsupported variant, no merkle root, no leader, bad
   signature, stripped proof, the `invalid_sig` / `invalid_data` /
   `invalid_unknown` split, delivery (`fec_sets`, `fec_sets_decodable`, `shreds_missed`,
-  `shreds_duplicated`, `missed_pct`, which includes this host's own drops), and — with `grpc_sources` configured — the
-  `deshred_*` reconstruction counters. **`unmatched_senders`** lists the `(sender ip, local port)`
-  pairs whose traffic matched no provider, largest first: usually a provider IP missing from
-  its `ips`. The same delivery table and the top unmatched senders are printed at exit.
+  `shreds_duplicated`, `missed_pct`, which includes this host's own drops), and — with a gRPC feed configured — the
+  `deshred_*` reconstruction counters. The same delivery table is printed at exit, together
+  with the top senders whose traffic matched no provider: usually a provider IP missing from its
+  `ips`. Those senders are not in the archive.
 - **`fec_sets.parquet`** — one row per (provider, slot, FEC set) with timing,
   delivery counts, and validity. This is the table you compare providers on.
 - **`shreds.parquet`** — one row per shred, only present if you passed
@@ -525,7 +529,7 @@ Each `part-NNN/` contains:
   you passed `--dump-txns`. See below.
 - **`data_sets.parquet`** — one row per (provider, data set) the local deshred rebuilt:
   `complete_rx_ns` (arrival of the shred that completed it), `decoded_ns`, `decode_cpu_ns`,
-  `recovered`. Absent with `local_deshred: false` and no `grpc_sources`.
+  `recovered`. Absent with `local_deshred: false` and no gRPC feed.
 - **`probes.jsonl`** — one JSON object per line, told apart by `kind`: `echo` (UDP echo probe
   with hub timestamps, `rtt_ns`, `offset_ns`; a lost probe has them null), `ping` (ICMP round,
   with loss, only for an IP whose echo went unanswered; `reason` says why), `clock` (kernel
@@ -579,8 +583,8 @@ raw material behind it: one row per **(transaction, source)** — when that sour
 first had that transaction on this machine, and whatever the source itself said
 about it.
 
-Pass `--dump-txns` to write it. It needs the transaction comparison configured
-(`grpc_sources`), and it is as large as `--dump-shreds`:
+Pass `--dump-txns` to write it. It needs the transaction comparison (on
+unless you set `local_deshred: false` and have no gRPC feed), and it is as large as `--dump-shreds`:
 every source repeats every transaction the cluster produces, votes included.
 
 | column | meaning |

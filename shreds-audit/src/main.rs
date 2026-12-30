@@ -164,7 +164,7 @@ fn main() -> Result<()> {
     if args.dump_txns && txn_compare.is_none() {
         eprintln!(
             "--dump-txns has no effect: transactions.parquet comes from the transaction \
-             comparison, and neither `grpc_sources` nor `local_deshred: true` is configured"
+             comparison, which needs a `deshred` or `geyser` provider, or `local_deshred: true`"
         );
     }
     let dump_txns = args.dump_txns && txn_compare.is_some();

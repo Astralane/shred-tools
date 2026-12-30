@@ -18,7 +18,11 @@ pub struct Config {
     #[serde(default = "default_bind_ip")]
     pub bind_ip: Ipv4Addr,
 
-    #[serde(default)]
+    /// Every feed as written in the file; `validate` sorts it into `providers` and `grpc_sources`.
+    #[serde(default, rename = "providers")]
+    pub feeds: Vec<FeedCfg>,
+
+    #[serde(skip)]
     pub providers: Vec<ProviderCfg>,
 
     #[serde(default = "default_out_dir")]
@@ -182,6 +186,36 @@ impl ExportMode {
             Self::Off => "off",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedType {
+    #[default]
+    Shred,
+    Deshred,
+    Geyser,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FeedCfg {
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub kind: FeedType,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub ips: Vec<Ipv4Addr>,
+    #[serde(default)]
+    pub echo: Option<SocketAddrV4>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub x_token: Option<String>,
+    #[serde(default)]
+    pub commitment: Option<String>,
+    #[serde(default)]
+    pub rotate: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -379,7 +413,45 @@ impl Config {
             .unwrap_or(1)
     }
 
+    fn split_feeds(&mut self) -> Result<()> {
+        for f in std::mem::take(&mut self.feeds) {
+            let mode = match f.kind {
+                FeedType::Shred => {
+                    let Some(port) = f.port else {
+                        bail!(
+                            "provider `{}`: `type: shred` needs the UDP `port` it sends to; for a \
+                             feed with a `url`, set `type: deshred` or `type: geyser`",
+                            f.name
+                        );
+                    };
+                    self.providers.push(ProviderCfg {
+                        name: f.name,
+                        port,
+                        ips: f.ips,
+                        echo: f.echo,
+                    });
+                    continue;
+                }
+                FeedType::Deshred => GrpcMode::Deshred,
+                FeedType::Geyser => GrpcMode::Transactions,
+            };
+            let Some(url) = f.url else {
+                bail!("provider `{}`: `type: deshred` and `type: geyser` need a `url`", f.name);
+            };
+            self.grpc_sources.push(GrpcSourceCfg {
+                name: f.name,
+                url,
+                x_token: f.x_token,
+                mode,
+                commitment: f.commitment,
+                rotate: f.rotate,
+            });
+        }
+        Ok(())
+    }
+
     pub fn validate(&mut self) -> Result<()> {
+        self.split_feeds()?;
         self.rpc_endpoint()?;
         if self.onchain_rpc_url.as_ref().is_some_and(|u| u.trim().is_empty()) {
             bail!("config: `onchain_rpc_url` is set but empty");
@@ -387,7 +459,7 @@ impl Config {
         self.onchain_rpc_endpoint()?;
 
         if self.providers.is_empty() && self.grpc_sources.is_empty() {
-            bail!("config: `providers` and `grpc_sources` are empty");
+            bail!("config: `providers` is empty");
         }
 
         for p in &self.providers {
@@ -412,17 +484,16 @@ impl Config {
             }
         }
         let mut names = HashSet::new();
-        if !self.providers.iter().all(|p| names.insert(p.name.as_str())) {
-            bail!("config: duplicate provider names");
+        let feed_names = self.providers.iter().map(|p| &p.name);
+        for name in feed_names.chain(self.grpc_sources.iter().map(|g| &g.name)) {
+            if !names.insert(name) {
+                bail!("config: two providers are named `{name}`; give each its own name");
+            }
         }
 
-        let mut grpc_names = HashSet::new();
         for g in &self.grpc_sources {
             if g.url.trim().is_empty() {
                 bail!("grpc source `{}` has an empty url", g.name);
-            }
-            if !grpc_names.insert(g.name.as_str()) {
-                bail!("config: duplicate grpc source name `{}`", g.name);
             }
             match g.mode {
                 GrpcMode::Transactions => match g.effective_commitment().to_lowercase().as_str() {
@@ -549,8 +620,8 @@ grpc_sources:
         assert_eq!(cfg.onchain_lag_slots, 32);
         assert_eq!(cfg.onchain_sample_secs, 5);
         assert_eq!(
-            cfg.onchain_rpc_endpoint().unwrap().label(),
-            "generic http://localhost:8899"
+            cfg.onchain_rpc_endpoint().unwrap().url(),
+            "http://localhost:8899"
         );
     }
 
@@ -623,8 +694,8 @@ onchain_rpc_url: http://my-node:8899
         let mut cfg: Config = serde_yaml::from_str(yaml).unwrap();
         cfg.validate().unwrap();
         assert_eq!(
-            cfg.onchain_rpc_endpoint().unwrap().label(),
-            "generic http://my-node:8899"
+            cfg.onchain_rpc_endpoint().unwrap().url(),
+            "http://my-node:8899"
         );
     }
 
@@ -660,7 +731,7 @@ onchain_rpc_url: http://my-node:8899
         "#;
         let mut cfg: Config = serde_yaml::from_str(yaml).unwrap();
         let err = cfg.validate().unwrap_err();
-        assert!(err.to_string().contains("are empty"));
+        assert!(err.to_string().contains("is empty"));
     }
 
     #[test]
@@ -690,7 +761,8 @@ onchain_rpc_url: http://my-node:8899
               - name: shreds
                 ips: [127.0.0.1]
         "#;
-        let err = serde_yaml::from_str::<Config>(yaml).err().unwrap();
+        let mut cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("port"), "{err}");
     }
 
@@ -729,12 +801,12 @@ grpc_sources:
         ))
         .unwrap();
         assert_eq!(
-            cfg.rpc_endpoint().unwrap().label(),
-            "shyft https://rpc.shyft.to"
+            cfg.rpc_endpoint().unwrap().url(),
+            "https://rpc.shyft.to?api_key=k"
         );
         assert_eq!(
-            cfg.onchain_rpc_endpoint().unwrap().label(),
-            "shyft https://rpc.shyft.to",
+            cfg.onchain_rpc_endpoint().unwrap().url(),
+            "https://rpc.shyft.to?api_key=k",
             "the audits default to the main endpoint"
         );
         let cfg = parse_full(&format!(
@@ -742,8 +814,8 @@ grpc_sources:
         ))
         .unwrap();
         assert_eq!(
-            cfg.rpc_endpoint().unwrap().label(),
-            "helius https://mainnet.helius-rpc.com"
+            cfg.rpc_endpoint().unwrap().url(),
+            "https://mainnet.helius-rpc.com?api-key=k"
         );
     }
 
@@ -757,9 +829,40 @@ grpc_sources:
     }
 
     #[test]
+    fn one_provider_list_holds_every_feed_type() {
+        let cfg = parse_full(
+            r#"
+providers:
+  - {name: raw, type: shred, port: 20001}
+  - {name: untyped, port: 20002}
+  - {name: decoded, type: deshred, url: "http://a:1", x_token: K}
+  - {name: geyser, type: geyser, url: "http://b:1", commitment: confirmed}
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.listen_ports(), [20001, 20002]);
+        let grpc: Vec<_> = cfg.grpc_sources.iter().map(|g| (g.name.as_str(), g.mode)).collect();
+        assert_eq!(grpc, [("decoded", GrpcMode::Deshred), ("geyser", GrpcMode::Transactions)]);
+        assert_eq!(cfg.grpc_sources[0].x_token.as_deref(), Some("K"));
+        assert_eq!(cfg.grpc_sources[1].effective_commitment(), "confirmed");
+    }
+
+    #[test]
+    fn a_feed_with_the_wrong_fields_or_a_reused_name_is_rejected() {
+        for (feeds, expected) in [
+            ("[{name: a, url: 'http://a:1'}]", "type: deshred"),
+            ("[{name: a, type: geyser, port: 1}]", "need a `url`"),
+            ("[{name: a, port: 1}, {name: a, type: deshred, url: 'http://a:1'}]", "named `a`"),
+        ] {
+            let err = parse_full(&format!("providers: {feeds}\n")).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[test]
     fn a_feed_list_alone_is_a_complete_config() {
         let cfg = parse_full(DESHRED_SOURCE).unwrap();
-        assert_eq!(cfg.rpc_endpoint().unwrap().label(), format!("generic {DEFAULT_RPC_URL}"));
+        assert_eq!(cfg.rpc_endpoint().unwrap().url(), DEFAULT_RPC_URL);
         assert!(cfg.local_deshred);
         assert!(!cfg.rotating(&cfg.grpc_sources[0]));
     }

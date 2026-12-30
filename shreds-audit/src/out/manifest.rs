@@ -14,11 +14,11 @@ use crate::{
     verify::{ProviderVerifyStats, VerifyStats},
 };
 
-use super::{hostname, now_unix_ns, WindowStats};
+use super::{now_unix_ns, WindowStats};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GIT_COMMIT: &str = env!("GIT_COMMIT");
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 #[derive(Serialize, Clone)]
 pub struct Manifest {
@@ -26,7 +26,6 @@ pub struct Manifest {
     pub tool_version: &'static str,
     pub git_commit: &'static str,
     pub schema_version: u32,
-    pub hostname: String,
     /// The operator's id for whoever ran this capture (`client_id` in the config).
     pub client_id: Option<String>,
     /// Latest kernel clock-discipline sample. Matching these timestamps against another
@@ -37,7 +36,6 @@ pub struct Manifest {
     pub clock_source: &'static str,
     pub timestamp_semantics: &'static str,
     pub providers: Vec<String>,
-    pub rpc_url: String,
     pub leader_schedule_epoch: Option<u64>,
     pub min_slot: u64,
     pub max_slot: u64,
@@ -47,9 +45,6 @@ pub struct Manifest {
     pub counters: Counters,
     pub provider_shreds: Vec<ProviderShreds>,
     pub provider_pings: Vec<ProviderPing>,
-    /// Since start: the `(sender ip, local port)` pairs sending the most datagrams that matched
-    /// no provider. A sender here is usually a provider IP missing from that provider's `ips`.
-    pub unmatched_senders: Vec<crate::rx::UnmatchedSender>,
     pub leader_names: std::collections::HashMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub txn_compare: Option<TxnCompareSummary>,
@@ -327,15 +322,8 @@ pub fn build_manifest(
     let unmatched = counters.udp_unmatched;
     if unmatched > 0 {
         notes.push(format!(
-            "{unmatched} datagrams matched no provider rule and were ignored. Top senders since \
-             start (sender -> local port: packets): {}. Add a sender to the matching provider's \
-             `ips` if it is theirs; full list in `unmatched_senders`",
-            rx_stats
-                .top_unmatched(5)
-                .iter()
-                .map(|u| format!("{} -> {}: {}", u.src_ip, u.dst_port, u.packets))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "{unmatched} datagrams matched no provider rule and were ignored. The summary printed \
+             at exit lists the top senders; add one to the matching provider's `ips` if it is theirs"
         ));
     }
     notes.extend(netmon.mixed_senders(cfg, registry));
@@ -426,7 +414,6 @@ pub fn build_manifest(
         tool_version: VERSION,
         git_commit: GIT_COMMIT,
         schema_version: SCHEMA_VERSION,
-        hostname: hostname(),
         client_id: cfg.client_id.clone(),
         clock,
         started_at_unix_ns: started_at,
@@ -435,7 +422,6 @@ pub fn build_manifest(
         timestamp_semantics: "absolute unix nanoseconds; provider deltas are exact subtractions \
                               on a single host clock, no baseline provider involved",
         providers: registry.names().to_vec(),
-        rpc_url: cfg.rpc_endpoint().map(|r| r.label()).unwrap_or_default(),
         leader_schedule_epoch: schedule.epoch(),
         min_slot: stats.min_slot_or_zero(),
         max_slot: stats.max_slot,
@@ -444,7 +430,6 @@ pub fn build_manifest(
         rows_txns: stats.rows_txns,
         provider_shreds: provider_shreds(registry, vstats, stats, txn),
         provider_pings: netmon.provider_pings(cfg, registry),
-        unmatched_senders: rx_stats.top_unmatched(20),
         leader_names: schedule.leader_names(),
         txn_compare: txn.cloned(),
         counters,

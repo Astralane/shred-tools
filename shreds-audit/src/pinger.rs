@@ -599,6 +599,7 @@ mod tests {
             onchain_rpc: None,
             filter_rotation: Default::default(),
             bind_ip: Ipv4Addr::UNSPECIFIED,
+            feeds: vec![],
             providers: vec![ProviderCfg {
                 name: "shreds-a".into(),
                 port: 20001,

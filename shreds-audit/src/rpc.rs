@@ -123,14 +123,12 @@ impl RpcEndpoint {
         self.provider.omits_votes()
     }
 
+    /// Goes into the archive, so it never carries the address.
     pub fn label(&self) -> String {
-        let (scheme, rest) = self.base.split_once("://").unwrap_or(("http", &self.base));
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        let host = authority.rsplit('@').next().unwrap_or_default();
-        format!("{} {scheme}://{host}", self.provider.label())
+        format!("{} RPC", self.provider.label())
     }
 
-    fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         let Some(token) = &self.token else {
             return self.base.clone();
         };
@@ -223,19 +221,19 @@ mod tests {
     }
 
     #[test]
-    fn the_label_never_contains_the_token() {
+    fn the_label_never_contains_the_token_or_the_address() {
         let e = cfg(RpcProvider::Shyft, "", Some("SECRET"))
             .resolve()
             .unwrap();
         assert!(!e.label().contains("SECRET"));
-        assert_eq!(e.label(), "shyft https://rpc.shyft.to");
+        assert_eq!(e.label(), "shyft RPC");
         for url in [
             "https://node.example?api-key=SECRET",
             "https://node.example/SECRET",
             "https://user:SECRET@node.example",
         ] {
             let e = cfg(RpcProvider::Generic, url, None).resolve().unwrap();
-            assert_eq!(e.label(), "generic https://node.example");
+            assert_eq!(e.label(), "generic RPC");
         }
     }
 

@@ -320,10 +320,9 @@ fn recover_parts(out_dir: &Path) {
 
 fn archive_name(manifest: &Manifest) -> String {
     format!(
-        "shred-audit-{}-{}.zip",
+        "shred-audit-{}.zip",
         chrono::DateTime::from_timestamp_nanos(manifest.started_at_unix_ns)
-            .format("%Y%m%dT%H%M%SZ"),
-        manifest.hostname
+            .format("%Y%m%dT%H%M%SZ")
     )
 }
 

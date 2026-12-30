@@ -70,6 +70,7 @@ mod tests {
             onchain_rpc: None,
             filter_rotation: Default::default(),
             bind_ip: Ipv4Addr::UNSPECIFIED,
+            feeds: vec![],
             providers,
             output_dir: "./out".into(),
             export: Default::default(),
