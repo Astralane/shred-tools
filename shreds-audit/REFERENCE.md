@@ -367,7 +367,7 @@ off everywhere.
 #### Running it forever: Postgres + Grafana
 
 ```sh
-docker compose up -d                                  # postgres + grafana + the collector
+docker compose up -d                                  # postgres + grafana + the collector + one zip
 ```
 
 To run the collector natively instead, start only the stack:
@@ -377,14 +377,10 @@ docker compose up -d grafana                          # also starts postgres
 cargo run --release -- --config config.yaml --export postgres --no-tui
 ```
 
-For one zip with every transaction and shred, run the collector for 10 minutes in zip mode. The
-file lands in `out/`:
-
-```sh
-docker compose stop audit
-docker compose run --rm zip
-docker compose start audit
-```
+The Docker image runs with `--export both --dump-shreds --dump-txns`: Postgres gets everything for
+as long as it runs, and the first `rotate_secs` (10 minutes) also land in `out/` as one zip with
+every shred and transaction. The zip stops there so it can't fill the disk. Each start of the
+`audit` container records a new one. `--export postgres` turns the zip off.
 
 The stack's Postgres listens on `127.0.0.1:5432` (`$POSTGRES_PORT` changes the port, and
 `$GRAFANA_PORT` does the same for Grafana; user `postgres`, password

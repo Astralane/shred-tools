@@ -79,10 +79,10 @@ fn main() -> Result<()> {
     let registry = Arc::new(Registry::build(&cfg));
     let export_mode = args.export.unwrap_or(cfg.export.mode);
 
-    if export_mode != ExportMode::Zip && (args.dump_shreds || args.dump_txns || args.live) {
+    if !export_mode.zip() && (args.dump_shreds || args.dump_txns || args.live) {
         bail!(
             "--dump-shreds, --dump-txns and --live all write into the zip archive, but export \
-             mode is `{}`. Use `--export zip`, or drop the flag",
+             mode is `{}`. Use `--export zip` or `--export both`, or drop the flag",
             export_mode.label()
         );
     }
@@ -113,7 +113,7 @@ fn main() -> Result<()> {
     let exit = Arc::new(AtomicBool::new(false));
     {
         let exit = exit.clone();
-        let msg = if export_mode == ExportMode::Zip {
+        let msg = if export_mode.zip() {
             "\nshutting down, flushing archive..."
         } else {
             "\nshutting down..."
@@ -155,10 +155,8 @@ fn main() -> Result<()> {
     let mut sig_cache = SigCache::default();
     let mut aggregator = Aggregator::new(cfg.fec_max_wait_slots);
 
-    let filter_db = match export_mode {
-        ExportMode::Postgres => Some(out::connection_url(&cfg.export.postgres)?),
-        _ => None,
-    };
+    let filter_db =
+        export_mode.postgres().then(|| out::connection_url(&cfg.export.postgres)).transpose()?;
     let txn_rows = args.dump_txns || cfg.export.clickhouse.enabled;
     let mut txn_compare = TxnCompare::start(&cfg, txn_rows, filter_db, telemetry.clone())?;
     if args.dump_txns && txn_compare.is_none() {
@@ -175,7 +173,9 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    let rotate_every = sink.rotate_interval();
+    let mut rotate_every = sink.rotate_interval();
+    let mut zip_ends_after =
+        if export_mode == ExportMode::Both { rotate_every.take() } else { None };
     let flush_every = sink.flush_interval();
     let mut window_start = out::now_unix_ns();
     let mut stats = WindowStats::default();
@@ -361,6 +361,15 @@ fn main() -> Result<()> {
                 txn_snap.as_ref(), aggregator.shreds_after_window(), window_start, &telemetry,
             );
             sink.flush(&manifest)?;
+        }
+
+        if zip_ends_after.is_some_and(|after| started.elapsed() >= after) {
+            zip_ends_after = None;
+            let manifest = build_manifest(
+                &stats, &cfg, &registry, &netmon, &schedule, &rx_stats, &vstats,
+                txn_snap.as_ref(), aggregator.shreds_after_window(), window_start, &telemetry,
+            );
+            sink.finish_zip(manifest);
         }
 
         if rotate_every.is_some_and(|every| last_rotate.elapsed() >= every) {

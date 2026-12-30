@@ -3,7 +3,7 @@ mod ch;
 mod manifest;
 mod pg;
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, thread::JoinHandle, time::Duration};
 
 use anyhow::Result;
 
@@ -24,11 +24,10 @@ pub use manifest::{
 pub use pg::{connection_url, PgSink};
 pub(crate) use pg::counter_deltas;
 
-#[allow(clippy::large_enum_variant)]
-pub enum Sink {
-    Zip(ZipSink),
-    Pg(PgSink),
-    Off,
+pub struct Sink {
+    zip: Option<ZipSink>,
+    pg: Option<PgSink>,
+    closing: Option<JoinHandle<Result<PathBuf>>>,
 }
 
 impl Sink {
@@ -39,68 +38,62 @@ impl Sink {
         dump_shreds: bool,
         dump_txns: bool,
     ) -> Result<Self> {
-        Ok(match mode {
-            ExportMode::Zip => Sink::Zip(ZipSink::open(cfg, dump_shreds, dump_txns)?),
-            ExportMode::Postgres => Sink::Pg(PgSink::open(cfg, registry)?),
-            ExportMode::Off => Sink::Off,
+        Ok(Self {
+            zip: mode.zip().then(|| ZipSink::open(cfg, dump_shreds, dump_txns)).transpose()?,
+            pg: mode.postgres().then(|| PgSink::open(cfg, registry)).transpose()?,
+            closing: None,
         })
     }
 
     pub fn rotate_interval(&self) -> Option<Duration> {
-        match self {
-            Sink::Zip(z) => z.rotate_interval(),
-            Sink::Pg(_) | Sink::Off => None,
-        }
+        self.zip.as_ref().and_then(ZipSink::rotate_interval)
     }
 
     pub fn flush_interval(&self) -> Option<Duration> {
-        match self {
-            Sink::Pg(p) => Some(p.flush_interval()),
-            Sink::Zip(_) | Sink::Off => None,
-        }
+        self.pg.as_ref().map(PgSink::flush_interval)
     }
 
     pub fn write_sets(&mut self, reg: &Registry, rows: &[SetRow]) -> Result<u64> {
-        match self {
-            Sink::Zip(z) => z.write_sets(reg, rows),
-            Sink::Pg(p) => {
-                p.write_sets(rows);
-                Ok(0)
-            }
-            Sink::Off => Ok(0),
+        if let Some(p) = &mut self.pg {
+            p.write_sets(rows);
         }
+        self.zip.as_mut().map_or(Ok(0), |z| z.write_sets(reg, rows))
     }
 
     pub fn write_shreds(&mut self, reg: &Registry, rows: &[VerifiedShred]) -> Result<u64> {
-        match self {
-            Sink::Zip(z) => z.write_shreds(reg, rows),
-            Sink::Pg(_) | Sink::Off => Ok(0),
-        }
+        self.zip.as_mut().map_or(Ok(0), |z| z.write_shreds(reg, rows))
     }
 
     pub fn write_txns(&mut self, labels: &[(String, SourceKind)], rows: &[TxnRow]) -> Result<u64> {
-        match self {
-            Sink::Zip(z) => z.write_txns(labels, rows),
-            Sink::Pg(_) | Sink::Off => Ok(0),
-        }
+        self.zip.as_mut().map_or(Ok(0), |z| z.write_txns(labels, rows))
     }
 
     pub fn write_telemetry(&mut self, reg: &Registry, t: &TelemetryBatch) -> Result<()> {
-        match self {
-            Sink::Zip(z) => z.write_telemetry(reg, t),
-            Sink::Pg(_) | Sink::Off => Ok(()),
-        }
+        self.zip.as_mut().map_or(Ok(()), |z| z.write_telemetry(reg, t))
     }
 
     pub fn rotate(&mut self, manifest: Manifest) -> Result<Option<PathBuf>> {
-        match self {
-            Sink::Zip(z) => z.rotate(manifest).map(Some),
-            Sink::Pg(_) | Sink::Off => Ok(None),
-        }
+        self.zip.as_mut().map(|z| z.rotate(manifest)).transpose()
+    }
+
+    /// Ends the zip while the Postgres export goes on. Writes the file on its own thread, so the
+    /// capture never waits for the disk.
+    pub fn finish_zip(&mut self, manifest: Manifest) {
+        let Some(z) = self.zip.take() else {
+            return;
+        };
+        self.closing = Some(std::thread::spawn(move || {
+            let done = z.close(manifest);
+            match &done {
+                Ok(path) => eprintln!("zip ready: {}", path.display()),
+                Err(e) => eprintln!("could not write the zip: {e:#}"),
+            }
+            done
+        }));
     }
 
     pub fn flush(&mut self, manifest: &Manifest) -> Result<()> {
-        if let Sink::Pg(p) = self {
+        if let Some(p) = &mut self.pg {
             p.flush(manifest);
         }
         Ok(())
@@ -112,20 +105,17 @@ impl Sink {
         rows: &[SetRow],
         manifest: Manifest,
     ) -> Result<()> {
-        match self {
-            Sink::Zip(z) => z.write_live(reg, rows, manifest),
-            Sink::Pg(_) | Sink::Off => Ok(()),
-        }
+        self.zip.as_ref().map_or(Ok(()), |z| z.write_live(reg, rows, manifest))
     }
 
     pub fn close(self, manifest: Manifest) -> Result<Option<PathBuf>> {
-        match self {
-            Sink::Zip(z) => z.close(manifest).map(Some),
-            Sink::Pg(p) => {
-                p.close();
-                Ok(None)
-            }
-            Sink::Off => Ok(None),
+        if let Some(p) = self.pg {
+            p.close();
+        }
+        match (self.zip, self.closing) {
+            (Some(z), _) => z.close(manifest).map(Some),
+            (None, Some(h)) => h.join().expect("zip thread panicked").map(Some),
+            (None, None) => Ok(None),
         }
     }
 }
@@ -315,5 +305,28 @@ mod tests {
         assert_eq!(s.rows_txns, 0);
         assert_eq!(s.min_slot, 7);
         assert_eq!(s.max_slot, 9);
+    }
+
+    #[test]
+    fn a_finished_zip_is_kept_and_takes_no_more_rows() {
+        let dir = std::env::temp_dir().join(format!("shreds-audit-finish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg: Config =
+            serde_yaml::from_str("providers:\n  - name: a\n    port: 20001\n").unwrap();
+        cfg.validate().unwrap();
+        cfg.output_dir = dir.display().to_string();
+        let reg = Registry::build(&cfg);
+        let mut sink = Sink::open(&cfg, ExportMode::Zip, &reg, false, false).unwrap();
+        let rows = [set_row(1, 0, 0, 0)];
+
+        assert_eq!(sink.write_sets(&reg, &rows).unwrap(), 1);
+        sink.finish_zip(Manifest::default());
+        assert_eq!(sink.write_sets(&reg, &rows).unwrap(), 0);
+
+        let path = sink.close(Manifest::default()).unwrap().unwrap();
+        assert!(path.is_file());
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, 1, "only the zip stays behind");
     }
 }

@@ -20,7 +20,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GIT_COMMIT: &str = env!("GIT_COMMIT");
 pub const SCHEMA_VERSION: u32 = 6;
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Default)]
 pub struct Manifest {
     pub tool: &'static str,
     pub tool_version: &'static str,

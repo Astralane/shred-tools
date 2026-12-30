@@ -27,4 +27,4 @@ COPY --from=build /usr/local/bin/shred-audit /usr/local/bin/shred-audit
 RUN /usr/local/bin/shred-audit --version
 
 ENTRYPOINT ["/usr/local/bin/shred-audit"]
-CMD ["--config", "/etc/shred-audit/config.yaml", "--export", "postgres", "--no-tui"]
+CMD ["--config", "/etc/shred-audit/config.yaml", "--export", "both", "--dump-shreds", "--dump-txns", "--no-tui"]

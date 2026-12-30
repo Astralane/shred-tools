@@ -175,6 +175,8 @@ pub enum ExportMode {
     #[default]
     Zip,
     Postgres,
+    /// Postgres all the time, plus one zip of the first `rotate_secs`.
+    Both,
     Off,
 }
 
@@ -183,8 +185,17 @@ impl ExportMode {
         match self {
             Self::Zip => "zip",
             Self::Postgres => "postgres",
+            Self::Both => "both",
             Self::Off => "off",
         }
+    }
+
+    pub fn zip(self) -> bool {
+        matches!(self, Self::Zip | Self::Both)
+    }
+
+    pub fn postgres(self) -> bool {
+        matches!(self, Self::Postgres | Self::Both)
     }
 }
 

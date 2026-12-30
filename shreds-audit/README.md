@@ -105,21 +105,14 @@ You'll see one line per feed:
 - **Delay**: how far behind the fastest feed it was. 0 means it was first.
 - **Missed**: transactions that landed on chain but this feed never sent.
 
-Let it run for an hour, then send us a screenshot.
-
 To stop it, run `docker compose down`.
 
-## 5. Send us the details (zip)
+## 5. Send us the zip
 
-The screenshot shows who is faster. To find out why, we need the zip. This records 10 minutes:
+After 10 minutes a `.zip` file appears in the `out/` folder. Send it to us: it shows us why one
+feed is faster than another. Grafana keeps running.
 
-```sh
-docker compose stop audit
-docker compose run --rm zip
-docker compose start audit
-```
-
-Send us the newest `.zip` file from the `out/` folder.
+For a new zip, run `docker compose restart audit` and wait 10 minutes again.
 
 - **Inside:** the arrival time of every shred and transaction, the names and
   IPs of your feeds, and the IP of your server. We use the IPs to see which way the shreds travel.

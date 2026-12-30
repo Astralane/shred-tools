@@ -293,18 +293,23 @@ fn bundle_parts(out_dir: &Path, parts_dir: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Bundles the parts a run left behind when it died before `close`.
+/// Bundles the parts a run left behind when it died before `close`, and drops its half-written files.
 fn recover_parts(out_dir: &Path) {
     let Ok(rd) = fs::read_dir(out_dir) else {
         return;
     };
     for e in rd.flatten() {
         let p = e.path();
-        let stale = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(".parts-"));
-        if !stale || !p.is_dir() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if !p.is_dir() {
+            continue;
+        }
+        if name.starts_with(".work-") {
+            let _ = fs::remove_dir_all(&p);
+            continue;
+        }
+        if !name.starts_with(".parts-") {
             continue;
         }
         if part_files(&p).is_empty() {
